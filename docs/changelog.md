@@ -2,6 +2,52 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Phase 2.1.0] - 2026-12-23
+
+### Added
+- **Web converter**: the project site converts a deck inside the browser tab (Pyodide). It offers a preview, a single HTML file and a ZIP, and lists what needs a look.
+- `--single-file` writes one HTML file with everything embedded. `--skip-hidden` leaves out hidden slides.
+- Viewer: slide overview (`O`), full screen (`F`), Home/End, swipe, printing one slide per page.
+- Links between slides, combined and secondary-axis charts, stacked and percent charts, data labels, `arcTo` curves, callouts and more preset shapes.
+- A sample deck with invented data, a test suite, and `tools/` to rebuild both the deck and the site files.
+
+### Fixed
+- **Charts**: the extractor looked for the chart root inside itself, so no chart was ever drawn. Charts now render, and Chart.js is copied next to the output instead of loading from a CDN.
+- **Inheritance**: titles, body text, bullets, positions, colours and backgrounds set on the layout or master are applied. Before, such titles were 18 pt and could collapse to one word per line. A quick style on a shape, title or body text box sets the text colour and the typeface, also when the deck has a default font. White text on a filled box stays white. Table styles set the typeface in the same way, and text that is explicitly not bold stays so in a bold header row.
+- A word that is only slightly wider than its box, for example because a font is missing on the viewer's computer, stays in one piece. Only much longer ones, such as web addresses, are broken.
+- Links in titles, body text and tables use the link colour of the theme.
+- The outline of a rectangle, text box or picture is centred on its edge, as in PowerPoint. It takes no room from the text or picture inside, so a thicker line does not change where the text wraps.
+- Text on a shape with a picture fill sits on the picture instead of below it. The description of a picture that a browser cannot show, such as WMF, stays inside the picture's box.
+- **Animations** never started. Entrance effects, including wipe and split, now play in order.
+- Shadows were about 0 px wide. Video and audio inside pictures showed only the poster image.
+- Pictures from different parts with the same relationship id overwrote each other.
+- `javascript:` and local file links are removed.
+- **Safety**: coordinates, colours, shape ids and font names from the deck are checked or escaped, so a deck from someone else cannot add script to the converted page.
+- 100% stacked charts show the numbers from the deck in labels, tooltips and the data table. Only the stacked series are turned into shares, not a line on a second axis.
+- Data labels stay on the series that has them, also in combined charts. They can show category and series names, and a single point can have its own text.
+- Text in charts is never cut or printed over other text, and the plot keeps at least 35% of the chart's width and height. Long names end in "…". Category names and value labels that do not fit are left out. If the plot still has no room, the text gets smaller once, and after that the chart becomes a table.
+- **View data** on each chart opens a table with every axis title, name and number in full, all levels of a category, custom labels, percentages and bubble sizes. Tooltips show them too. Bubble tooltips used to show the radius in pixels instead of the size.
+- Horizontal bar charts with a second value axis (for example tornado charts) draw each bar on its own category and put the second scale at the top. Value axes that run backwards are followed. Scatter charts draw a second X axis, and points placed over columns or bars keep their own positions. The legend and the data table keep the order of the deck.
+- A chart with two pairs of axes uses the pair whose category axis is visible as its main one, whatever order the file lists its series in. A second value axis that the deck hides shares the main scale. Combinations outside these rules, such as a chart that shows only its second scale, become a table with a line in the report. Logarithmic axes are reported, because they are drawn with even steps.
+- Large numbers in the data table are written out (`1,234,567` instead of `1.23457e+06`), and small ones are no longer rounded to 0 in labels.
+- Labels set to sit inside a bar stay inside it. When they do not fit they move next to it and take the chart's text colour, so white labels no longer disappear on a white slide.
+- Points of a line chart stand between the axis ticks unless the deck places them on the ticks.
+- Value axes leave room above the largest value, and percent axes read 0%, 10%, 20%, also when the percent format comes from the data.
+- Column charts that vary the colour by point do so.
+- Fonts that PowerPoint embeds in a deck are named in the report. They were ignored without a word, while the documentation said they were converted.
+- Warnings about shapes and charts name the slide.
+- A bar with its own colour keeps it. Dates on a chart axis follow their number format.
+- Table styles that take a fill or border from the theme are applied, so white header text stays readable.
+- SmartArt text sits in its own box instead of the middle of the shape.
+- `convert.sh` and `convert.bat` always looked for `presentation.html`. They now use the name of the deck, and the shell script no longer waits for an answer when it runs inside another script.
+- `from scripts.convert_pptx_to_html_v2 import EnhancedPPTXToHTMLV2` works from the repository root.
+
+### Changed
+- Pictures keep their original file name in `assets/` (`image5.png` instead of `slide1_img_rId2.png`).
+- The `dpi` argument is accepted but has no effect. It had none before either; the documentation said otherwise.
+- `requirements.txt` lists only `fonttools`, the one library the converter uses.
+- The site no longer states "98%+ visual fidelity", "1-2 s per slide" or "150 DPI". Nothing in the repository measured them.
+
 ## [Phase 2.0.1] - 2026-08-23
 
 ### 📝 Patch Release: Documentation & Project Site

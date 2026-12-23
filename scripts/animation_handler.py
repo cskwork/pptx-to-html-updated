@@ -1,470 +1,148 @@
 #!/usr/bin/env python3
 """
-Animation Extraction and CSS/JavaScript Mapping
+Animation Extraction and CSS Mapping
 생성일: 2025-01-21
-설명: PowerPoint 애니메이션을 CSS/JavaScript 애니메이션으로 변환
+설명: PowerPoint 나타내기 애니메이션을 CSS 애니메이션으로, 그림자/반사 효과를 CSS로 변환
 """
 
-from typing import Dict, List, Optional
+import math
+from typing import Callable, Dict, List, Optional
 from xml.etree import ElementTree as ET
+
+P = '{http://schemas.openxmlformats.org/presentationml/2006/main}'
+
+# 나타내기(entr) 효과의 presetID → viewer.css의 키프레임
+ENTRANCE_PRESETS = {
+    1: 'ppt-appear', 2: 'ppt-fly', 3: 'ppt-fade', 4: 'ppt-zoom', 5: 'ppt-fade', 6: 'ppt-zoom',
+    8: 'ppt-zoom', 9: 'ppt-fade', 10: 'ppt-fade', 12: 'ppt-fly', 13: 'ppt-zoom', 16: 'ppt-split',
+    17: 'ppt-zoom', 18: 'ppt-wipe', 21: 'ppt-spin', 22: 'ppt-wipe', 23: 'ppt-zoom', 26: 'ppt-bounce',
+    31: 'ppt-spin', 37: 'ppt-rise', 42: 'ppt-rise', 45: 'ppt-spin', 47: 'ppt-descend',
+    49: 'ppt-spin', 53: 'ppt-zoom'
+}
+# presetSubtype 비트: 1 위, 2 오른쪽, 4 아래, 8 왼쪽
+DIRECTIONS = ((8, 'left'), (2, 'right'), (1, 'top'), (4, 'bottom'))
+CLICK_PAUSE_MS = 250
+DEFAULT_DURATION_MS = 500
 
 
 class AnimationHandler:
-    """PowerPoint 애니메이션을 웹 애니메이션으로 변환하는 클래스"""
+    """PowerPoint 애니메이션과 효과를 CSS로 변환하는 클래스"""
 
-    def __init__(self, ns: Dict[str, str], logger=None):
-        """
-        Args:
-            ns: XML 네임스페이스 딕셔너리
-            logger: ConversionLogger 인스턴스
-        """
+    def __init__(self, ns: Dict[str, str], logger, resolve_color: Callable[[ET.Element], Optional[str]]):
         self.ns = ns
         self.logger = logger
+        self.resolve_color = resolve_color
 
-        # PowerPoint 애니메이션 → CSS 애니메이션 매핑
-        self.animation_mapping = {
-            'appear': 'fadeIn',
-            'fade': 'fadeIn',
-            'fadeIn': 'fadeIn',
-            'fadeOut': 'fadeOut',
-            'fly': 'slideIn',
-            'flyIn': 'slideIn',
-            'flyOut': 'slideOut',
-            'wipe': 'wipeIn',
-            'split': 'splitIn',
-            'strips': 'fadeIn',
-            'shape': 'scaleIn',
-            'wheel': 'rotateIn',
-            'randomBars': 'fadeIn',
-            'grow': 'scaleIn',
-            'shrink': 'scaleOut',
-            'zoom': 'zoomIn',
-            'swivel': 'rotateIn',
-            'bounce': 'bounceIn'
+    def extract_slide_animations(self, slide_xml: ET.Element) -> Dict[str, Dict]:
+        """
+        도형 ID별 나타내기 효과. 클릭을 기다리지 않고 원래 순서대로 이어서 재생하도록
+        시작 시각을 계산한다. 같은 도형에 효과가 여러 개면 첫 번째를 쓴다.
+        """
+        effects: Dict[str, Dict] = {}
+        skipped = 0
+        previous_start = previous_end = 0
+
+        for node in slide_xml.iterfind('p:timing//p:cTn[@presetClass]', self.ns):
+            effect = self._parse_effect(node)
+            if effect is None:
+                skipped += 1
+                continue
+            trigger = node.get('nodeType')
+            if trigger == 'withEffect':
+                start = previous_start
+            elif trigger == 'clickEffect' and previous_end:
+                start = previous_end + CLICK_PAUSE_MS
+            else:
+                start = previous_end
+            effect['delay'] += start
+            previous_start, previous_end = start, max(previous_end, effect['delay'] + effect['duration'])
+            effects.setdefault(effect.pop('shape_id'), effect)
+
+        if skipped:
+            self.logger.debug(f'{skipped} emphasis, exit or motion effect(s) not animated')
+        return effects
+
+    def _parse_effect(self, node: ET.Element) -> Optional[Dict]:
+        target = node.find('.//p:spTgt', self.ns)
+        if node.get('presetClass') != 'entr' or target is None:
+            return None
+
+        durations = [self._milliseconds(child.get('dur')) for child in node.iter(f'{P}cTn') if child is not node]
+        subtype = self._milliseconds(node.get('presetSubtype')) or 0
+        condition = node.find('p:stCondLst/p:cond', self.ns)
+        name = ENTRANCE_PRESETS.get(self._milliseconds(node.get('presetID')), 'ppt-fade')
+        duration = max([d for d in durations if d is not None], default=0)
+        return {
+            'shape_id': target.get('spid', ''),
+            'name': name,
+            'direction': next((side for bit, side in DIRECTIONS if subtype & bit), 'bottom'),
+            'duration': 1 if name == 'ppt-appear' else max(duration, 1) if duration > 1 else DEFAULT_DURATION_MS,
+            'delay': (self._milliseconds(condition.get('delay')) or 0) if condition is not None else 0
         }
-
-        # 방향 매핑
-        self.direction_mapping = {
-            'fromLeft': 'Left',
-            'fromRight': 'Right',
-            'fromTop': 'Top',
-            'fromBottom': 'Bottom',
-            'fromTopLeft': 'TopLeft',
-            'fromTopRight': 'TopRight',
-            'fromBottomLeft': 'BottomLeft',
-            'fromBottomRight': 'BottomRight'
-        }
-
-    def extract_slide_animations(self, slide_xml: ET.Element) -> List[Dict]:
-        """
-        슬라이드에서 애니메이션 추출
-
-        Args:
-            slide_xml: 슬라이드 XML 엘리먼트
-
-        Returns:
-            애니메이션 정보 리스트
-        """
-        animations = []
-
-        # timing 엘리먼트 찾기
-        timing = slide_xml.find('.//p:timing', self.ns)
-        if timing is None:
-            return animations
-
-        # 애니메이션 시퀀스 파싱
-        tn_lst = timing.find('.//p:tnLst', self.ns)
-        if tn_lst is None:
-            return animations
-
-        for par in tn_lst.findall('.//p:par', self.ns):
-            anim_data = self._parse_animation_node(par)
-            if anim_data:
-                animations.append(anim_data)
-
-        if animations and self.logger:
-            self.logger.debug(f"Extracted {len(animations)} animation(s)")
-
-        return animations
-
-    def _parse_animation_node(self, node: ET.Element) -> Optional[Dict]:
-        """
-        애니메이션 노드 파싱
-
-        Args:
-            node: 애니메이션 노드 엘리먼트
-
-        Returns:
-            애니메이션 데이터 딕셔너리
-        """
-        try:
-            # cTn (Common Time Node) 찾기
-            c_tn = node.find('.//p:cTn', self.ns)
-            if c_tn is None:
-                return None
-
-            # 지속 시간 (밀리초)
-            duration = int(c_tn.get('dur', '1000'))
-
-            # 딜레이
-            delay = int(c_tn.get('delay', '0'))
-
-            # 애니메이션 효과 찾기
-            anim_effect = node.find('.//p:animEffect', self.ns)
-            if anim_effect is None:
-                return None
-
-            # 효과 타입
-            transition = anim_effect.get('transition', 'in')
-            filter_type = anim_effect.get('filter', 'fade')
-
-            # 타겟 찾기
-            tgt_el = node.find('.//p:tgtEl', self.ns)
-            if tgt_el is None:
-                return None
-
-            # 타겟 shape ID
-            sp_tgt = tgt_el.find('.//p:spTgt', self.ns)
-            if sp_tgt is None:
-                return None
-
-            shape_id = sp_tgt.get('spid', '')
-
-            # CSS 애니메이션 이름 매핑
-            css_animation = self.animation_mapping.get(filter_type, 'fadeIn')
-
-            return {
-                'shape_id': shape_id,
-                'type': css_animation,
-                'duration': duration,
-                'delay': delay,
-                'transition': transition
-            }
-
-        except Exception as e:
-            if self.logger:
-                self.logger.warning(f"Failed to parse animation node", exception=e)
-            return None
-
-    def generate_css_animations(self) -> str:
-        """
-        CSS 애니메이션 키프레임 생성
-
-        Returns:
-            CSS 문자열
-        """
-        css = """
-/* PowerPoint Animation Effects */
-@keyframes fadeIn {
-    from { opacity: 0; }
-    to { opacity: 1; }
-}
-
-@keyframes fadeOut {
-    from { opacity: 1; }
-    to { opacity: 0; }
-}
-
-@keyframes slideInLeft {
-    from {
-        opacity: 0;
-        transform: translateX(-100%);
-    }
-    to {
-        opacity: 1;
-        transform: translateX(0);
-    }
-}
-
-@keyframes slideInRight {
-    from {
-        opacity: 0;
-        transform: translateX(100%);
-    }
-    to {
-        opacity: 1;
-        transform: translateX(0);
-    }
-}
-
-@keyframes slideInTop {
-    from {
-        opacity: 0;
-        transform: translateY(-100%);
-    }
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
-}
-
-@keyframes slideInBottom {
-    from {
-        opacity: 0;
-        transform: translateY(100%);
-    }
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
-}
-
-@keyframes scaleIn {
-    from {
-        opacity: 0;
-        transform: scale(0);
-    }
-    to {
-        opacity: 1;
-        transform: scale(1);
-    }
-}
-
-@keyframes scaleOut {
-    from {
-        opacity: 1;
-        transform: scale(1);
-    }
-    to {
-        opacity: 0;
-        transform: scale(0);
-    }
-}
-
-@keyframes zoomIn {
-    from {
-        opacity: 0;
-        transform: scale(0.3);
-    }
-    to {
-        opacity: 1;
-        transform: scale(1);
-    }
-}
-
-@keyframes rotateIn {
-    from {
-        opacity: 0;
-        transform: rotate(-200deg);
-    }
-    to {
-        opacity: 1;
-        transform: rotate(0);
-    }
-}
-
-@keyframes bounceIn {
-    0% {
-        opacity: 0;
-        transform: scale(0.3);
-    }
-    50% {
-        opacity: 1;
-        transform: scale(1.05);
-    }
-    70% {
-        transform: scale(0.9);
-    }
-    100% {
-        opacity: 1;
-        transform: scale(1);
-    }
-}
-
-.animated {
-    animation-duration: 1s;
-    animation-fill-mode: both;
-}
-
-.animated-fast {
-    animation-duration: 0.5s;
-}
-
-.animated-slow {
-    animation-duration: 2s;
-}
-"""
-        return css
-
-    def generate_animation_javascript(self, animations: List[Dict], shape_id_map: Dict[str, str]) -> str:
-        """
-        애니메이션 제어 JavaScript 생성
-
-        Args:
-            animations: 애니메이션 정보 리스트
-            shape_id_map: Shape ID → HTML Element ID 매핑
-
-        Returns:
-            JavaScript 문자열
-        """
-        if not animations:
-            return ""
-
-        # 애니메이션 데이터를 JSON 형식으로 변환
-        anim_configs = []
-        for anim in animations:
-            shape_id = anim['shape_id']
-            element_id = shape_id_map.get(shape_id)
-
-            if element_id:
-                anim_configs.append({
-                    'elementId': element_id,
-                    'type': anim['type'],
-                    'duration': anim['duration'],
-                    'delay': anim['delay']
-                })
-
-        if not anim_configs:
-            return ""
-
-        import json
-        anim_json = json.dumps(anim_configs, ensure_ascii=False)
-
-        js = f"""
-// PowerPoint Animation Controller
-(function() {{
-    const animations = {anim_json};
-
-    function playAnimations() {{
-        animations.forEach(function(anim) {{
-            const element = document.getElementById(anim.elementId);
-            if (element) {{
-                // 초기 상태: 숨김
-                element.style.opacity = '0';
-
-                // 애니메이션 적용
-                setTimeout(function() {{
-                    element.style.animation = anim.type + ' ' + (anim.duration / 1000) + 's ease-out forwards';
-                }}, anim.delay);
-            }}
-        }});
-    }}
-
-    // 슬라이드가 활성화될 때 애니메이션 재생
-    document.addEventListener('slideChanged', playAnimations);
-
-    // 초기 슬라이드 애니메이션 재생
-    if (document.querySelector('.slide.active')) {{
-        setTimeout(playAnimations, 100);
-    }}
-}})();
-"""
-        return js
-
-    def apply_shadow_effects(self, sp_pr: ET.Element) -> Optional[str]:
-        """
-        그림자 효과를 CSS로 변환
-
-        Args:
-            sp_pr: Shape Properties 엘리먼트
-
-        Returns:
-            CSS box-shadow 문자열 또는 None
-        """
-        if sp_pr is None:
-            return None
-
-        # effectLst에서 그림자 효과 찾기
-        effect_lst = sp_pr.find('.//a:effectLst', self.ns)
-        if effect_lst is None:
-            return None
-
-        # 외부 그림자 (outerShdw)
-        outer_shadow = effect_lst.find('.//a:outerShdw', self.ns)
-        if outer_shadow is not None:
-            return self._parse_outer_shadow(outer_shadow)
-
-        # 내부 그림자 (innerShdw)
-        inner_shadow = effect_lst.find('.//a:innerShdw', self.ns)
-        if inner_shadow is not None:
-            return self._parse_inner_shadow(inner_shadow)
-
-        return None
-
-    def _parse_outer_shadow(self, shadow_elem: ET.Element) -> str:
-        """
-        외부 그림자 파싱
-
-        Args:
-            shadow_elem: outerShdw 엘리먼트
-
-        Returns:
-            CSS box-shadow 문자열
-        """
-        # 블러 반경
-        blur_rad = int(shadow_elem.get('blurRad', '50000'))  # EMU
-        blur_px = (blur_rad / 914400) * 96 / 1000  # px로 변환
-
-        # 거리
-        dist = int(shadow_elem.get('dist', '38100'))  # EMU
-        dist_px = (dist / 914400) * 96 / 1000
-
-        # 방향 (각도)
-        dir_angle = int(shadow_elem.get('dir', '2700000')) / 60000  # 도 단위로 변환
-        import math
-        offset_x = dist_px * math.cos(math.radians(dir_angle))
-        offset_y = dist_px * math.sin(math.radians(dir_angle))
-
-        # 색상
-        color = '#000000'
-        solid_fill = shadow_elem.find('.//a:srgbClr', self.ns)
-        if solid_fill is not None:
-            color = '#' + solid_fill.get('val', '000000')
-
-        # 투명도
-        alpha = 1.0
-        alpha_elem = solid_fill.find('.//a:alpha', self.ns) if solid_fill is not None else None
-        if alpha_elem is not None:
-            alpha_val = int(alpha_elem.get('val', '100000'))
-            alpha = alpha_val / 100000
-
-        return f"{offset_x:.1f}px {offset_y:.1f}px {blur_px:.1f}px rgba{self._hex_to_rgba(color, alpha)}"
-
-    def _parse_inner_shadow(self, shadow_elem: ET.Element) -> str:
-        """내부 그림자 파싱 (외부 그림자와 유사, 'inset' 추가)"""
-        base_shadow = self._parse_outer_shadow(shadow_elem)
-        return f"inset {base_shadow}"
 
     @staticmethod
-    def _hex_to_rgba(hex_color: str, alpha: float) -> str:
-        """
-        Hex 색상을 RGBA로 변환
-
-        Args:
-            hex_color: #RRGGBB 형식
-            alpha: 알파 값 (0.0 ~ 1.0)
-
-        Returns:
-            (R, G, B, A) 형식 문자열
-        """
-        hex_color = hex_color.lstrip('#')
-        r = int(hex_color[0:2], 16)
-        g = int(hex_color[2:4], 16)
-        b = int(hex_color[4:6], 16)
-        return f"({r}, {g}, {b}, {alpha:.2f})"
-
-    def apply_reflection_effects(self, sp_pr: ET.Element) -> Optional[str]:
-        """
-        반사 효과를 CSS로 변환
-
-        Args:
-            sp_pr: Shape Properties 엘리먼트
-
-        Returns:
-            CSS 문자열 또는 None
-        """
-        if sp_pr is None:
+    def _milliseconds(raw: Optional[str]) -> Optional[int]:
+        """'indefinite'처럼 숫자가 아닌 값은 None"""
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
             return None
 
-        # effectLst에서 반사 효과 찾기
-        effect_lst = sp_pr.find('.//a:effectLst', self.ns)
-        if effect_lst is None:
-            return None
+    # === 그림자와 반사 ===
 
-        reflection = effect_lst.find('.//a:reflection', self.ns)
-        if reflection is None:
+    def apply_shadow_effects(self, sp_pr: Optional[ET.Element]) -> Optional[Dict]:
+        """그림자를 {x, y, blur, color, inset} (px)로 변환"""
+        effects = sp_pr.find('a:effectLst', self.ns) if sp_pr is not None else None
+        if effects is None:
             return None
+        for tag, inset in (('a:outerShdw', False), ('a:innerShdw', True)):
+            shadow = effects.find(tag, self.ns)
+            if shadow is not None:
+                return self._parse_shadow(shadow, inset)
+        return None
 
-        # 반사 효과는 CSS만으로 완벽히 구현하기 어려우므로
-        # 간단한 box-reflect 사용 (WebKit 전용)
+    def _parse_shadow(self, shadow: ET.Element, inset: bool) -> Dict:
+        def emu_px(name: str) -> float:
+            return int(shadow.get(name, '0')) / 914400 * 96
+
+        angle = math.radians(int(shadow.get('dir', '0')) / 60000)
+        distance = emu_px('dist')
+        return {
+            'x': round(distance * math.cos(angle), 2),
+            'y': round(distance * math.sin(angle), 2),
+            'blur': round(emu_px('blurRad'), 2),
+            'color': self.resolve_color(shadow) or '#00000066',
+            'inset': inset
+        }
+
+    def apply_reflection_effects(self, sp_pr: Optional[ET.Element]) -> Optional[str]:
+        """반사 효과 (WebKit 전용 box-reflect로 근사)"""
+        if sp_pr is None or sp_pr.find('a:effectLst/a:reflection', self.ns) is None:
+            return None
         return "-webkit-box-reflect: below 2px linear-gradient(transparent, rgba(255,255,255,0.3))"
+
+
+def shadow_css(shadow: Dict, follows_outline: bool, line_width: float = 0.0) -> str:
+    """사각형은 box-shadow, 윤곽이 있는 도형과 그림은 drop-shadow로 그린다"""
+    offsets = f"{shadow['x']}px {shadow['y']}px"
+    if follows_outline and not shadow['inset']:
+        # drop-shadow의 값은 표준편차라 box-shadow 흐림 값의 절반이 같은 크기다
+        return f"filter: drop-shadow({offsets} {shadow['blur'] / 2:.2f}px {shadow['color']})"
+    # 테두리의 바깥쪽 절반은 상자 밖에 있으므로 그림자도 그만큼 넓힌다
+    spread = f" {line_width / 2:.2f}px" if line_width and not shadow['inset'] else ''
+    return f"box-shadow: {'inset ' if shadow['inset'] else ''}{offsets} {shadow['blur']}px{spread} {shadow['color']}"
+
+
+def animation_css(effect: Dict) -> List[str]:
+    """요소에 붙일 CSS 변수. 키프레임과 재생 조건은 viewer.css에 있다."""
+    vectors = {'left': (-1, 0), 'right': (1, 0), 'top': (0, -1), 'bottom': (0, 1)}
+    clips = {'left': '0 100% 0 0', 'right': '0 0 0 100%', 'top': '0 0 100% 0', 'bottom': '100% 0 0 0'}
+    x, y = vectors[effect['direction']]
+    return [
+        f"--anim-name: {effect['name']}",
+        f"--anim-duration: {effect['duration']}ms",
+        f"--anim-delay: {effect['delay']}ms",
+        f"--anim-x: {x}",
+        f"--anim-y: {y}",
+        f"--anim-clip: {clips[effect['direction']]}"
+    ]

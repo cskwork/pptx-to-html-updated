@@ -20,6 +20,7 @@ REM 파라미터 설정
 set "INPUT_FILE=%~1"
 set "OUTPUT_DIR=%~2"
 set "DPI=%~3"
+for %%F in ("%INPUT_FILE%") do set "DECK_NAME=%%~nF"
 
 if "%OUTPUT_DIR%"=="" set "OUTPUT_DIR=output"
 if "%DPI%"=="" set "DPI=150"
@@ -55,7 +56,6 @@ if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 REM 설정 정보 출력
 echo [94m📄 입력 파일:[0m %INPUT_FILE%
 echo [94m📁 출력 디렉토리:[0m %OUTPUT_DIR%
-echo [94m🖼️  이미지 DPI:[0m %DPI%
 echo.
 echo [93m🔄 변환 시작...[0m
 echo.
@@ -74,11 +74,11 @@ if %EXIT_CODE% equ 0 (
     echo.
     echo [94m📂 출력 파일:[0m
 
-    if exist "%OUTPUT_DIR%\presentation.html" (
-        echo   [92m✓[0m %OUTPUT_DIR%\presentation.html
+    if exist "%OUTPUT_DIR%\%DECK_NAME%.html" (
+        echo   [92m✓[0m %OUTPUT_DIR%\%DECK_NAME%.html
     )
-    if exist "%OUTPUT_DIR%\presentation_report.md" (
-        echo   [92m✓[0m %OUTPUT_DIR%\presentation_report.md
+    if exist "%OUTPUT_DIR%\%DECK_NAME%_report.md" (
+        echo   [92m✓[0m %OUTPUT_DIR%\%DECK_NAME%_report.md
     )
     if exist "%OUTPUT_DIR%\conversion.log" (
         echo   [92m✓[0m %OUTPUT_DIR%\conversion.log
@@ -89,13 +89,13 @@ if %EXIT_CODE% equ 0 (
 
     echo.
     echo [94m🌐 HTML 파일 열기:[0m
-    echo   start %OUTPUT_DIR%\presentation.html
+    echo   start "" "%OUTPUT_DIR%\%DECK_NAME%.html"
     echo.
 
     REM 자동으로 열기 제안
     set /p "OPEN_NOW=지금 브라우저에서 열까요? (y/n): "
     if /i "!OPEN_NOW!"=="y" (
-        start "" "%OUTPUT_DIR%\presentation.html"
+        start "" "%OUTPUT_DIR%\%DECK_NAME%.html"
     )
 ) else (
     echo [91m❌ 변환 실패 (종료 코드: %EXIT_CODE%)[0m
@@ -125,18 +125,11 @@ echo.
 echo 옵션:
 echo   input.pptx    변환할 PowerPoint 파일 (필수)
 echo   output_dir    출력 디렉토리 (기본값: output)
-echo   dpi           이미지 품질 DPI (기본값: 150)
-echo.
-echo DPI 설정 가이드:
-echo   72   - 빠른 변환, 작은 파일 크기
-echo   96   - 표준 웹 품질
-echo   150  - 권장 (기본값) - 고품질
-echo   300  - 최고 품질, 큰 파일 크기
+echo   dpi           이전 버전 호환용. 그림은 항상 원본 해상도로 저장합니다.
 echo.
 echo 예시:
 echo   convert.bat presentation.pptx
 echo   convert.bat presentation.pptx my_output
-echo   convert.bat presentation.pptx my_output 300
 echo.
 exit /b 1
 

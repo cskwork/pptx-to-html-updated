@@ -50,6 +50,7 @@ output/
 # Project specific - Test/Sample files
 *.pptx
 *.ppt
+!docs/demo/sample-deck.pptx
 
 # Project specific - Build artifacts
 scripts.zip

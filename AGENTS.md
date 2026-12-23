@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-PowerPoint to HTML Converter (Phase 2) - A production-ready Python tool that converts .pptx presentations to standalone HTML files with 98%+ visual fidelity. Supports charts, custom shapes, SmartArt, animations, tables, videos, and more.
+PowerPoint to HTML Converter (Phase 2) - A production-ready Python tool that converts .pptx presentations to HTML that opens offline. The same code runs in the browser on the project site (Pyodide). Do not state fidelity percentages; none has been measured. Supports charts, custom shapes, SmartArt, animations, tables, videos, and more.
 
 ## Essential Commands
 
@@ -13,26 +13,29 @@ PowerPoint to HTML Converter (Phase 2) - A production-ready Python tool that con
 # Install dependencies (required first time)
 pip install -r requirements.txt
 
-# Dependencies: python-pptx, openpyxl, fonttools
+# Dependency: fonttools (only for decks with ppt/fontTable.xml; PowerPoint .fntdata fonts are reported, not converted)
 ```
 
 ### Running Conversions
 
 ```bash
 # Phase 2 converter (recommended - full features)
-python scripts/convert_pptx_to_html_v2.py <input.pptx> <output_dir> [dpi]
+python scripts/convert_pptx_to_html_v2.py <input.pptx> [output_dir] [--single-file] [--skip-hidden]
 
 # Examples:
 python scripts/convert_pptx_to_html_v2.py presentation.pptx output/
-python scripts/convert_pptx_to_html_v2.py presentation.pptx output/ 300  # Higher quality
-python scripts/convert_pptx_to_html_v2.py presentation.pptx output/ 96   # Smaller files
+python scripts/convert_pptx_to_html_v2.py presentation.pptx output/ --single-file  # one file to send
 ```
 
-### No Test Framework Currently
-There is no test suite configured. When adding tests:
-- Use pytest framework
-- Place tests in a `tests/` directory
-- Follow pattern: `test_<module_name>.py`
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests
+python tools/build_site.py   # after any change in scripts/; tests/test_site.py fails until this runs
+```
+
+Place tests in `tests/test_<module_name>.py`.
 
 ## Architecture Overview
 
@@ -43,21 +46,25 @@ The converter follows a **separation of concerns** architecture with specialized
 ```
 EnhancedPPTXToHTMLV2 (Main Orchestrator)
     ├── ConversionLogger         → Logging & statistics tracking
+    ├── Theme                    → Theme colours, fonts, background fills, colour maps
+    ├── PlaceholderContext       → What a slide shape inherits from layout and master
+    ├── text_styles              → Merges inherited text formatting layers
     ├── ChartExtractor           → PowerPoint charts → Chart.js
     ├── ShapeGeometryConverter   → Custom shapes → SVG paths
-    ├── SmartArtParser           → SmartArt diagrams → HTML hierarchy
-    ├── AnimationHandler         → Animations → CSS/JavaScript
-    └── FontManager              → Font extraction & embedding
+    ├── smartart_parser          → SmartArt text when no drawing is stored
+    ├── AnimationHandler         → Entrance animations and shadows → CSS
+    ├── FontManager              → Names PowerPoint embedded fonts; converts fontTable.xml fonts
+    ├── links, package_paths     → Link safety rules, ZIP path rules
+    └── bundle + viewer/         → Page assembly, single-file output, viewer CSS/JS
 ```
 
 **Key principle:** Each module handles ONE responsibility. The main converter (`convert_pptx_to_html_v2.py`) orchestrates, but delegates all specialized tasks to dedicated modules.
 
 ### Critical Architectural Patterns
 
-1. **Two-Phase DPI Handling**
-   - `layout_dpi = 96`: Fixed for browser rendering (positioning, sizing)
-   - `image_dpi = 150`: Configurable for image export quality
-   - **Never mix these in calculations!** Use `emu_to_layout_px()` for positioning
+1. **Fixed layout DPI**
+   - `layout_dpi = 96`: Fixed for browser rendering. Use `emu_to_layout_px()` for every size and position
+   - The `dpi` argument is kept for older callers and has no effect. Pictures are copied, not resampled
 
 2. **Graceful Degradation**
    ```python
@@ -101,26 +108,33 @@ EnhancedPPTXToHTMLV2 (Main Orchestrator)
    - Chart.js initialization scripts
    - CSS animations
    - Navigation controls
-4. Output:
-   - presentation.html
-   - presentation_report.md (statistics)
-   - conversion.log
-   - assets/ directory (images, videos, audio)
+4. Output: see "Output Structure"
 ```
 
 ## File Organization
 
 ```
 scripts/
-├── convert_pptx_to_html_v2.py    # Main converter (Phase 2) - START HERE
+├── convert_pptx_to_html_v2.py    # Main converter and CLI - START HERE
+├── browser_entry.py               # Entry point for the web version (docs/convert-worker.js)
+├── bundle.py                      # HTML/CSS/JS assembly, --single-file
+├── viewer/                        # Viewer CSS and JS, vendored Chart.js
+├── theme.py, placeholders.py, text_styles.py   # Inheritance rules
+├── package_paths.py, links.py     # Path and link rules
 ├── logger.py                      # Logging system with statistics
 ├── chart_extractor.py             # Chart → Chart.js conversion
 ├── shape_geometry.py              # DrawingML → SVG path conversion
-├── smartart_parser.py             # SmartArt text extraction
+├── smartart_parser.py             # SmartArt text fallback
 ├── animation_handler.py           # Animations + shadow/reflection
-└── font_manager.py                # Font extraction (Phase 3)
+└── font_manager.py                # Embedded fonts: report .fntdata, convert fontTable.xml fonts
+
+tools/
+├── build_demo_deck.py             # Writes docs/demo/sample-deck.pptx (invented data)
+└── build_site.py                  # Writes docs/converter.zip and the converted sample
 
 docs/
+├── index.html, styles.css, app.js   # Project site
+├── converter.js, convert-worker.js, preview.html   # Web converter
 ├── architecture.md                # Detailed technical architecture (Korean)
 ├── changelog.md                   # Version history
 └── high_fidelity_plan.md          # Feature planning
@@ -159,8 +173,6 @@ shape.find('.//rPr')        # ❌ Will fail silently
 # Layout positioning (always 96 DPI)
 self.emu_to_layout_px(emu)  # Use this for position, width, height
 
-# Image export (configurable DPI)
-self.emu_to_px(emu, self.image_dpi)  # Use this for image extraction
 ```
 
 ### 2. Element Extraction Pattern
@@ -195,17 +207,7 @@ PowerPoint uses multiple color systems:
 
 ### 5. Chart.js Integration
 
-Charts use Chart.js 4.4.1 loaded from CDN:
-```javascript
-// Generated in HTML output
-<canvas id="chart_1"></canvas>
-<script>
-new Chart(document.getElementById('chart_1'), {
-    type: 'bar',  // Detected from PowerPoint chart type
-    data: { /* extracted from chart XML */ }
-});
-</script>
-```
+`ChartExtractor` writes the Chart.js config into `<canvas data-chart-config>`. `viewer/viewer.js` calls `drawChart()` when the slide first opens, shows the same data as a table if that returns null or fails, and adds a **View data** button to each chart. Anything the drawing shortens or leaves out must be in that table; axis titles carry the units and are listed under its caption (`axis_titles()`). `drawChart()` is in `viewer/chart_labels.js`; `bundle.py` puts it in front of `viewer.js`. Its rules, in order: numbers are whole or left out; the plot keeps at least 35% of the canvas; Chart.js places axis names and the legend, long ones end in `…`; value labels are drawn on the finished plot and never change it. Each chart group is read through its own axes (`_axes()`). The main pair is the one whose category axis is not deleted, otherwise the first pair in `c:plotArea`; group order never decides it (`_main_group()`). A second value axis that the deck shows is `y1`, or `x1` at the top when the bars are horizontal; a deleted one shares the main scale. Do not add special cases for other combinations: `_has_unclear_axes()` turns them into a table and a warning. Do not add layout loops that try to show every label. `tests/test_chart_labels.py` runs it with the vendored Chart.js and needs Node.js (skipped without it).
 
 **Supported chart types:**
 - Bar (2D/3D) → `barChart`
@@ -218,22 +220,21 @@ new Chart(document.getElementById('chart_1'), {
 ### Fully Implemented ✅
 - Text formatting (fonts, colors, bold, italic, underline)
 - Shape positioning (pixel-accurate with absolute positioning)
-- Images (150 DPI, up from 72 DPI in Phase 1)
+- Images (original files, never resampled)
 - Tables (borders, cell colors, text formatting)
 - Hyperlinks (text and shape level)
 - Videos & Audio (HTML5 players)
 - Backgrounds (solid and gradient)
 - **Charts** → Chart.js rendering
 - **Custom Shapes** → SVG path conversion
-- **SmartArt** → Text hierarchy extraction
-- **Animations** → CSS keyframes + JavaScript
-- **Shadows/Reflections** → CSS box-shadow
+- **SmartArt** → saved drawing part, or a text list without one
+- **Animations** → CSS keyframes, started by the viewer
+- **Shadows/Reflections** → CSS box-shadow, drop-shadow, box-reflect
 
 ### Known Limitations ⚠️
-- SmartArt: Only text content, visual layout simplified
 - Custom fonts: Fall back to web-safe fonts
 - Complex 3D effects: Not preserved
-- Master slide templates: Complex inheritance not fully supported
+- Table styles that PowerPoint keeps outside the file: only the Medium Style 2 family is built in
 - Macros/VBA: Never supported
 
 ## Development Guidelines
@@ -269,19 +270,10 @@ self.logger.critical("PPTX file corrupted")
 - **Variable names in English**
 - Use type hints: `def method(arg: str) -> Dict:`
 
-### DPI Configuration
-
-Default: 150 DPI (balance quality/performance)
-- 72 DPI: Fast, smaller files
-- 96 DPI: Standard web quality
-- 150 DPI: **Recommended** default
-- 300 DPI: High quality, larger files
-
 ## Common Pitfalls
 
-1. **Mixing layout_dpi and image_dpi**
-   - Always use `emu_to_layout_px()` for positioning
-   - Only use `emu_to_px(emu, image_dpi)` for image extraction
+1. **Forgetting to rebuild the site**
+   - `docs/converter.zip` is a copy of `scripts/`. Run `python tools/build_site.py`
 
 2. **Forgetting namespace prefixes in XPath**
    ```python
@@ -293,7 +285,7 @@ Default: 150 DPI (balance quality/performance)
    - Always check `self.rels_cache` first
 
 4. **Hardcoding paths in HTML**
-   - Use relative paths: `assets/slide1_img.png`
+   - Use relative paths: `assets/image1.png`
    - Never absolute paths
 
 5. **Assuming all elements exist**
@@ -304,14 +296,13 @@ Default: 150 DPI (balance quality/performance)
 
 ```
 output-directory/
-├── presentation.html              # Main file (open in browser)
-├── presentation_report.md         # Statistics and warnings
+├── <deck>.html, <deck>.css, <deck>.js
+├── <deck>.single.html             # With --single-file
+├── <deck>_report.md               # Statistics and warnings
 ├── conversion.log                 # Detailed logs
-└── assets/
-    ├── slide1_img_rId2.png        # Images (150 DPI)
-    ├── slide2_chart_1.json        # Chart data (if needed)
-    ├── slide3_video_rId5.mp4      # Videos
-    └── slide4_audio_rId7.mp3      # Audio files
+├── chart.umd.js                   # When the deck has charts
+├── assets/                        # Original pictures, videos, audio
+└── fonts/                         # Only for decks with ppt/fontTable.xml
 ```
 
 ## When Making Changes
@@ -324,11 +315,10 @@ output-directory/
 
 ## Dependencies
 
-- **python-pptx** (0.6.23+): PowerPoint file parsing
-- **openpyxl** (3.1.2+): Chart data extraction from embedded Excel
-- **fonttools** (4.51.0+): Font embedding (Phase 3 - in progress)
+- **fonttools** (4.38.0+): Converts fonts listed in ppt/fontTable.xml, imported only when needed
+- Development only (`requirements-dev.txt`): pytest, python-pptx
 
-Chart.js 4.4.1 loads from CDN in generated HTML (no Python dependency).
+Chart.js 4.4.1 is vendored in `scripts/viewer/chart.umd.js` and copied next to the output.
 
 ## Python Version
 

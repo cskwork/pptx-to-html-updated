@@ -1,120 +1,112 @@
 # PPTX to HTML Converter
 
-Turn a PowerPoint deck into HTML you can open in any browser. Point the converter at a `.pptx` file and you get back a small folder of HTML, CSS and JavaScript that looks and behaves like the original: same text styling, charts, media, animations, even the fonts embedded in the file. It reads the `.pptx` directly (it's just a ZIP of XML), so PowerPoint itself is never needed.
+Turn a PowerPoint deck into a web page. Text stays text, charts stay charts, links and media keep working, and the result opens in any browser without a server or an internet connection. PowerPoint is never needed: the converter reads the `.pptx` directly.
 
-Phase 2. Python 3.7+.
+**[Convert a deck in your browser](https://cskwork.github.io/pptx-to-html-updated/)** · [Architecture](docs/architecture.md) · [Changelog](docs/changelog.md)
 
-🌐 **[Live site](https://cskwork.github.io/pptx-to-html-updated/)** · [Architecture](docs/architecture.md) · [Changelog](docs/changelog.md)
+The web version runs this same Python code inside the browser tab. The deck is not uploaded.
 
 ## Quick start
+
+You need Python 3.7 or newer.
 
 ```bash
 pip install -r requirements.txt
 python scripts/convert_pptx_to_html_v2.py deck.pptx output/
 ```
 
-Open `output/deck.html` in a browser and you're done. Image quality defaults to 150 DPI; add a third argument to change it:
+Open `output/deck.html`.
 
-```bash
-python scripts/convert_pptx_to_html_v2.py deck.pptx output/ 300
-```
+| Option | What it does |
+|---|---|
+| `--single-file` | Also writes `deck.single.html` with pictures and media inside it, ready to email |
+| `--skip-hidden` | Leaves out slides that are hidden in PowerPoint |
 
-If you'd rather call it from code:
+A third positional argument (`dpi`) is still accepted so older scripts keep working. It has no effect: pictures are always copied at their original resolution.
+
+From Python:
 
 ```python
 from scripts.convert_pptx_to_html_v2 import EnhancedPPTXToHTMLV2
 
-converter = EnhancedPPTXToHTMLV2("deck.pptx", output_dir="output", dpi=150)
-html_path = converter.convert()   # path to the HTML file, or None if something broke
+html_path = EnhancedPPTXToHTMLV2("deck.pptx", output_dir="output", skip_hidden=True).convert()
+# None if the deck could not be converted
 ```
 
-There are also `convert.sh` and `convert.bat` wrappers that handle filename quoting for you.
-
-## What survives the trip
-
-Most of a slide comes through intact. Text keeps its font, size, color, bold/italic/underline, alignment, bullets and numbered lists. Shapes keep their position, size, rotation, fills (solid and gradient) and borders. Images export at your chosen DPI, video and audio play inline with HTML5 players, tables keep their borders and cell styling, and hyperlinks stay clickable whether they're on text or on a whole shape. Backgrounds resolve the way PowerPoint resolves them: slide first, then layout, then master, with theme colors carried over.
-
-A few things deserve their own mention:
-
-**Charts become live Chart.js canvases**, not screenshots. Bar, line, pie, doughnut, area, scatter, radar and bubble all work, including the 3D variants. Chart.js loads from a CDN, so viewing charts needs an internet connection.
-
-**Custom shapes convert to SVG.** About two dozen common presets (arrows, flowchart blocks, polygons, a star) have hand-drawn paths, and freeform geometry is traced into SVG paths. Anything more exotic falls back to a plain rectangle.
-
-**Embedded fonts are extracted and re-served as WOFF webfonts**, so your typefaces survive on machines that don't have them. Decks without embedded fonts fall back to web-safe stacks.
-
-**Entrance animations** (fade, fly, zoom, bounce and friends) become CSS keyframes that replay each time the slide appears.
-
-**SmartArt is text-only.** You get the words in a labeled outline, not the diagram layout.
-
-## What doesn't work yet
-
-- Macros/VBA, slide notes, and transition sounds are ignored
-- Connectors and uncommon preset shapes render as rectangles
-- `arcTo` curves inside custom paths are skipped (logged as warnings)
-- `wipe` and `split` entrance effects map to keyframes that aren't generated yet, so affected elements may stay hidden; re-save the deck without those effects as a workaround
-- Reflections render in Chromium and Safari, not Firefox
+`convert.sh` (macOS, Linux) and `convert.bat` (Windows) wrap the same command and offer to open the result. `convert.sh` also passes on `--single-file` and `--skip-hidden`; on Windows, use the Python command for these two.
 
 ## What you get
 
 ```
 output/
 ├── deck.html            # the presentation
-├── deck.css             # styles: slides, animations, viewer chrome
-├── deck.js              # navigation, animation replay, chart rendering
-├── deck_report.md       # what was converted, counts and warnings
-├── conversion.log       # full log
-├── assets/              # images, videos, audio pulled from the deck
-└── fonts/               # converted embedded fonts, when present
+├── deck.css / deck.js   # styles and viewer
+├── chart.umd.js         # Chart.js 4.4.1 (MIT), only when the deck has charts
+├── deck.single.html     # only with --single-file
+├── deck_report.md       # counts, warnings and errors
+├── conversion.log
+└── assets/              # pictures, video and audio
 ```
 
-The bundle ships with a small viewer: arrow keys and on-screen buttons to navigate, a progress bar, and scaling that fits any screen size.
+### Viewer
 
-## Good to know
+| Action | Keys and gestures |
+|---|---|
+| Next, previous | Arrow keys, Space, Page Up/Down, swipe, on-screen buttons |
+| First, last | Home, End |
+| All slides | `O` |
+| Full screen | `F` |
+| All axis titles, names and numbers of a chart | Point at the chart, tap it or press Tab, then choose **View data** |
+| Link to one slide | Add `?slide=3` to the address |
+| Save as PDF | Print from the browser. Each slide becomes one page. |
 
-- Expect roughly 1–2 seconds per slide and around 100 MB of memory for typical decks.
-- The only library actually required is `fonttools` (embedded font conversion). `requirements.txt` also lists `python-pptx` and `openpyxl`, but the converter parses the OOXML itself and never imports them.
-- One broken shape won't kill a conversion. Failures are logged per element and summarized in the report file.
+## What converts, and its limits
+
+| In the deck | In the web page | Limits |
+|---|---|---|
+| Text | Fonts, sizes, colours, bullets, numbering and spacing, including everything set on the layout or master | Fonts embedded in the deck are not carried over and are listed in the report. On a computer without the original font, a similar one is used and lines can break differently |
+| Charts | Bar, column, line, area, pie, doughnut, scatter, radar, bubble and combined charts, drawn by Chart.js | 3D charts are drawn flat. Labels and axes show plain numbers and percentages, without currency signs or other number formats. Each chart uses one text size. A chart can have a second value axis, at the right or, for horizontal bars, at the top; its bars stand beside the others instead of over them. When the deck hides that second axis, its series share the first scale. Axis combinations that cannot be read reliably become a table, and the report says so. Logarithmic axes are drawn with even steps, also with a line in the report. A second category axis is not drawn, and its names are listed in **View data**. Where space is short, long names and axis titles end in “…”, and some category names and value labels are left out. A chart that is too small for its text becomes a table. Point at a chart, tap it or press Tab, then choose **View data** to see every axis title, name and number in full. Of categories with several levels, such as quarters under years, the chart shows the innermost level and the table shows all. Stock, surface and map charts are skipped with a warning |
+| Tables | Merged cells, header and total rows, banding, borders | Built-in styles that PowerPoint does not store in the file lose their colours, except the default Medium Style 2 family |
+| Shapes | Common presets, connectors and freeform outlines as SVG | Other presets become rectangles. Pattern fills, fills shared by a group and outlines defined by formulas are not reproduced. All are reported |
+| Animations | Entrance effects, played in order when the slide opens | They do not wait for clicks. Exit, emphasis and motion path effects are skipped |
+| Links | Web links and jumps between slides | Links that run a program or open a local file are removed |
+| Pictures, media | Original files, with cropping; video and audio controls | WMF, EMF and TIFF pictures cannot be shown by browsers and are reported |
+| SmartArt | The drawing PowerPoint saved with the diagram | Without that drawing, the text is shown as a list |
+
+Speaker notes, comments, slide transitions and macros are left out. Reflections appear in Chromium and Safari, not in Firefox.
+
+One broken element does not stop a conversion. It is skipped, logged and listed in the report.
 
 ## Troubleshooting
 
-**Filenames with spaces or non-Latin characters?** Quote them:
+- **File name with spaces or Korean characters:** put it in quotes, for example `./convert.sh "(한글) 파일명.pptx"`.
+- **"Old .ppt file or a password-protected deck":** open it in PowerPoint, remove the password, and save it as `.pptx`.
+- **Fonts look different:** the page uses the fonts installed on the computer that opens it. Install the font there, or choose one most computers have, such as Arial. Embedding fonts in PowerPoint does not help: PowerPoint stores them in a compressed format that this converter does not read.
+- **Something is missing:** read `deck_report.md`. It names the slide and the reason.
+
+## Development
+
 ```bash
-./convert.sh "deck (final).pptx"
-./convert.sh "(한글) 파일명.pptx"
+pip install -r requirements-dev.txt
+python -m pytest tests
+python tools/build_site.py      # after changing scripts/: refreshes the web converter and the sample page
 ```
 
-**Charts blank?** They need the Chart.js CDN at view time. Check the network and the browser console.
-
-**Fonts look wrong?** The deck probably doesn't embed its fonts. Embed them in PowerPoint before converting.
-
-**Big deck running out of memory?** Lower the DPI (`96` works fine for screens) or convert in batches.
-
-## Project layout
-
 ```
-pptx-to-html-updated/
-├── scripts/
-│   ├── convert_pptx_to_html_v2.py   # main converter, generates the HTML/CSS/JS bundle
-│   ├── chart_extractor.py           # chart XML → Chart.js configs
-│   ├── shape_geometry.py            # preset + custom geometry → SVG paths
-│   ├── smartart_parser.py           # SmartArt text extraction
-│   ├── animation_handler.py         # animations, shadows, reflections → CSS
-│   ├── font_manager.py              # embedded fonts (ODTTF) → WOFF + @font-face
-│   └── logger.py                    # logging, summary, markdown report
-├── docs/                            # architecture notes + this project's website
-├── convert.sh / convert.bat         # platform wrappers
-├── QUICKSTART.md
-├── SKILL.md                         # agent-skill manifest (Claude Code & friends)
-└── README.md
+├── scripts/                         # the converter; see docs/architecture.md
+│   ├── convert_pptx_to_html_v2.py   # command line and slide processing
+│   ├── browser_entry.py             # entry point for the web version
+│   ├── bundle.py, viewer/           # page assembly and the slide viewer
+│   ├── placeholders.py, text_styles.py, theme.py   # what a slide inherits
+│   └── chart_extractor.py, shape_geometry.py, animation_handler.py, ...
+├── tools/                           # builds the sample deck and the site files
+├── tests/
+├── docs/                            # website and documentation
+└── SKILL.md                         # agent skill manifest
 ```
+
+`docs/demo/sample-deck.pptx` is generated by `tools/build_demo_deck.py`. The company and every number in it are invented.
 
 ## Using it as an agent skill
 
-The repo ships a `SKILL.md`, so coding agents that discover skills (Claude Code et al.) can pick it up directly: point the agent at this repository and ask it to convert a deck. No extra setup.
-
-## More docs
-
-- [Landing page](https://cskwork.github.io/pptx-to-html-updated/) for the feature tour
-- [SKILL.md](SKILL.md) for agent-facing usage
-- [docs/architecture.md](docs/architecture.md) for how the pipeline works
-- [docs/changelog.md](docs/changelog.md) for version history
+The repository ships a `SKILL.md`. Point Claude Code or a similar agent at it and ask for a deck to be converted.

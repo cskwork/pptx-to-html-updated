@@ -8,11 +8,17 @@ Embedded Font Extraction and Conversion
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from xml.etree import ElementTree as ET
 
-from fontTools.ttLib import TTFont
+from package_paths import resolve_target
+
+
+def css_family_name(name: str) -> str:
+    """덱에서 온 글꼴 이름을 따옴표로 감싼 CSS 이름으로 바꾼다. CSS나 HTML을 끝낼 수 있는 기호는 뺀다."""
+    return "'" + re.sub(r"[^\w \-.&+()]", '', name) + "'"
 
 
 class FontManager:
@@ -31,7 +37,8 @@ class FontManager:
 
         self.ns = {
             'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
-            'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+            'p': 'http://schemas.openxmlformats.org/presentationml/2006/main',
+            'rel': 'http://schemas.openxmlformats.org/package/2006/relationships'
         }
 
         self.fonts_dir = self.output_dir / "fonts"
@@ -44,13 +51,14 @@ class FontManager:
             @font-face CSS 정의 리스트
         """
         font_faces: List[str] = []
+        self._report_powerpoint_fonts()
 
         try:
             font_table_xml = ET.fromstring(self.zip_ref.read('ppt/fontTable.xml'))
             rels_xml = ET.fromstring(self.zip_ref.read('ppt/_rels/fontTable.xml.rels'))
         except KeyError:
             if self.logger:
-                self.logger.info("No embedded fonts found in presentation")
+                self.logger.info("No convertible embedded fonts found in presentation")
             return font_faces
 
         rel_map = self._build_relationship_map(rels_xml)
@@ -99,14 +107,27 @@ class FontManager:
 
         return font_faces
 
+    def _report_powerpoint_fonts(self):
+        """PowerPoint가 덱에 넣는 .fntdata 글꼴은 압축 형식을 풀지 못하므로 이름을 알린다"""
+        try:
+            presentation = ET.fromstring(self.zip_ref.read('ppt/presentation.xml'))
+        except KeyError:
+            return
+        fonts = presentation.findall('p:embeddedFontLst/p:embeddedFont/p:font', self.ns)
+        names = [font.get('typeface') for font in fonts if font.get('typeface')]
+        if names and self.logger:
+            self.logger.warning(
+                f"Fonts embedded in the deck are not carried over: {', '.join(names)}. "
+                "A computer without them shows a similar font.")
+
     def _build_relationship_map(self, rels_xml: ET.Element) -> Dict[str, str]:
         """Relationship XML을 기반으로 ID → Target 매핑 생성"""
         rel_map = {}
-        for rel in rels_xml.findall('.//r:Relationship', self.ns):
+        for rel in rels_xml.findall('rel:Relationship', self.ns):
             rel_id = rel.get('Id')
             target = rel.get('Target')
             if rel_id and target:
-                normalized = f"ppt/{target.replace('..', '').lstrip('/')}"
+                normalized = resolve_target('ppt/_rels/fontTable.xml.rels', target)
                 rel_map[rel_id] = normalized
         return rel_map
 
@@ -147,6 +168,9 @@ class FontManager:
         TTF/OTF 데이터를 WOFF로 변환하고 CSS 정의 반환
         """
         try:
+            # 글꼴이 들어 있는 덱에서만 필요하므로 여기서 불러온다
+            from fontTools.ttLib import TTFont
+
             font_stream = io.BytesIO(font_bytes)
             tt_font = TTFont(font_stream)
 
@@ -161,7 +185,7 @@ class FontManager:
 
             css = (
                 "@font-face {\n"
-                f"    font-family: '{family_name}';\n"
+                f"    font-family: {css_family_name(family_name)};\n"
                 f"    src: url('fonts/{output_path.name}') format('woff');\n"
                 f"    font-weight: {font_weight};\n"
                 f"    font-style: {font_style};\n"
@@ -180,7 +204,7 @@ class FontManager:
             return None
 
     @staticmethod
-    def _extract_font_family(tt_font: TTFont) -> Optional[str]:
+    def _extract_font_family(tt_font) -> Optional[str]:
         """TTFont에서 family name 추출 (NameID 1 우선)"""
         name_table = tt_font['name']
 
