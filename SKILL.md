@@ -12,12 +12,12 @@ Convert the supplied presentation and verify it against the original. Keep the P
 Use the user's input and output paths. Resolve the script relative to this skill directory, not a hardcoded host installation:
 
 ```bash
-python3 <skill-dir>/scripts/convert_pptx_to_html_v2.py /abs/input.pptx /abs/output-dir 150
+python3 <skill-dir>/scripts/convert_pptx_to_html_v2.py /abs/input.pptx /abs/output-dir
 ```
 
-The final argument is optional image DPI (default 150). Layout uses fixed 96 DPI independently; increasing export DPI must not change element coordinates. Check the installed interpreter and dependencies in [requirements.txt](requirements.txt) before running; this package is not standard-library-only.
+Add `--single-file` when the user wants one file to send, and `--skip-hidden` to leave out slides hidden in PowerPoint. Pictures always keep their original resolution; a third positional DPI argument is accepted for older callers and has no effect. Fonts that PowerPoint embeds in the deck (`.fntdata`) are not converted; the report names them. `fonttools` from [requirements.txt](requirements.txt) is needed only for decks that carry a `ppt/fontTable.xml`, which PowerPoint does not write.
 
-The converter writes `<input-stem>.html`, a report, conversion log, and an `assets/` directory. Inspect the reported paths instead of assuming a fixed filename. Keep the assets beside the HTML when delivering or copying it. Charts use Chart.js from a CDN; this is not a single offline file unless those dependencies are explicitly bundled.
+The converter writes `<input-stem>.html`, a report, conversion log, and an `assets/` directory. Inspect the reported paths instead of assuming a fixed filename. Keep the whole folder together when delivering it: styles, scripts, `chart.umd.js`, and `assets/` are separate files. `<input-stem>.single.html` is the exception and stands alone. Neither needs an internet connection.
 
 ## Supported paths and limits
 
@@ -26,13 +26,13 @@ Inspect the result for features actually present in this deck:
 | Feature | Converter path | What to verify |
 |---|---|---|
 | Text, shapes, backgrounds, images, tables, hyperlinks, media | Main converter | Position, layering, formatting, missing content, links, and browser media playback |
-| Charts | `scripts/chart_extractor.py` | Extracted series/labels, chart type, and CDN availability |
+| Charts | `scripts/chart_extractor.py` | Extracted series/labels and chart type; 3D is drawn flat, stock and surface charts are skipped |
 | Custom shapes | `scripts/shape_geometry.py` | SVG geometry and positioning |
-| SmartArt | `scripts/smartart_parser.py` | Extracted text and simplified hierarchy; do not assume the original visual layout |
-| Animations and effects | `scripts/animation_handler.py` | Supported effects and timing; complex PowerPoint behavior may differ |
+| SmartArt | `scripts/smartart_parser.py` | Drawn from the saved diagram drawing; without one, only a text list appears |
+| Animations and effects | `scripts/animation_handler.py` | Entrance effects autoplay in order instead of waiting for clicks; exit, emphasis and path effects are skipped |
 | Fonts | `scripts/font_manager.py` | Availability, fallback, embedding permissions, and resulting line wraps |
 
-Complex master inheritance, advanced geometry, custom fonts, animations, and unsupported actions can degrade. The converter may continue after an element fails; exit 0 alone is not proof that every element survived. Read `conversion.log` and the generated report for warnings. Do not run embedded macros or publish the deck merely to convert it.
+Advanced geometry, custom fonts, animations, and unsupported actions can degrade. The converter may continue after an element fails; exit 0 alone is not proof that every element survived. Read `conversion.log` and the generated report for warnings. Do not run embedded macros or publish the deck merely to convert it.
 
 ## Verify and deliver
 

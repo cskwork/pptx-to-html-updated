@@ -1,431 +1,116 @@
-# Phase 2 Architecture Documentation
+# 구조 문서
 
-## Overview
+PPTX 파일은 XML을 묶은 ZIP이다. 변환기는 표준 라이브러리만으로 이 XML을 읽어 HTML, CSS, SVG와 Chart.js 설정으로 바꾼다. 명령줄과 웹 페이지가 같은 Python 코드를 쓴다.
 
-The Phase 2 PPTX to HTML Converter is a modular, production-ready system that converts PowerPoint presentations to standalone HTML files with 98%+ visual fidelity.
-
-## System Architecture
+## 전체 흐름
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                     User / CLI Interface                    │
-└────────────────────┬────────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────────┐
-│            EnhancedPPTXToHTMLV2 (Main Converter)           │
-│  - Orchestrates conversion process                         │
-│  - Manages slide processing                                 │
-│  - Generates final HTML                                     │
-└──┬────┬────┬────┬────┬────┬─────────────────────────────────┘
-   │    │    │    │    │    │
-   │    │    │    │    │    └──────┐
-   │    │    │    │    │           │
-   ▼    ▼    ▼    ▼    ▼           ▼
-┌──────┐ ┌──────┐ ┌──────┐ ┌──────┐ ┌──────┐ ┌──────────┐
-│Logger│ │Chart │ │Shape │ │Smart │ │Anim  │ │PPTX Zip  │
-│System│ │Extr. │ │Geom. │ │Art   │ │Handlr│ │File      │
-└──────┘ └──────┘ └──────┘ └──────┘ └──────┘ └──────────┘
+명령줄 (convert_pptx_to_html_v2.py)      웹 (docs/converter.js → convert-worker.js → browser_entry.py)
+                    └───────────────┬───────────────┘
+                     check_presentation(): 파일 종류 확인
+                                    │
+                     EnhancedPPTXToHTMLV2.convert()
+                                    │
+   슬라이드마다 process_slide()
+     1. 마스터와 레이아웃을 읽어 Theme, PlaceholderContext를 만든다
+     2. 배경을 슬라이드 → 레이아웃 → 마스터 순으로 찾는다
+     3. 마스터, 레이아웃, 슬라이드의 도형을 순서대로 처리한다
+     4. 나타내기 효과의 시작 시각을 계산한다
+                                    │
+   bundle.build_page(), build_stylesheet(): 결과 파일 조립
+                                    │
+   선택: bundle.write_single_file(): 파일 하나로 합치기
 ```
 
-## Module Descriptions
+## 모듈
 
-### 1. Main Converter (`convert_pptx_to_html_v2.py`)
+규칙만 담은 모듈은 파일이나 화면을 다루지 않으므로 작은 XML 조각만으로 검사할 수 있다.
 
-**책임(Responsibilities):**
-- PPTX 파일 언팩 및 XML 파싱
-- 슬라이드 순회 및 요소 추출
-- 모듈 간 조율
-- HTML 생성 및 파일 출력
+| 모듈 | 책임 | 입출력 |
+|---|---|---|
+| `package_paths.py` | ZIP 안의 관계 파일 경로와 대상 경로 해석 | 없음 |
+| `links.py` | 허용할 주소, 슬라이드 이동, 파일 이름의 URL 변환 | 없음 |
+| `text_styles.py` | 겹쳐진 문단 서식 합치기, 자동 맞춤, 글머리표 | 없음 |
+| `placeholders.py` | 도형이 따르는 레이아웃과 마스터 도형 찾기 | 없음 |
+| `theme.py` | 테마 색, 글꼴, 배경 채우기, 색 대응표, 기본 표 스타일 | 없음 |
+| `shape_geometry.py` | 프리셋과 자유형 도형을 SVG 경로로 변환 | 없음 |
+| `animation_handler.py` | 나타내기 효과와 그림자를 CSS로 변환 | 없음 |
+| `smartart_parser.py` | 저장된 그림이 없는 SmartArt의 글 추출 | 없음 |
+| `chart_extractor.py` | 차트 XML을 Chart.js 설정으로 변환 | ZIP 읽기 |
+| `font_manager.py` | PowerPoint가 포함한 글꼴(.fntdata)의 이름을 알리고, `ppt/fontTable.xml`에 적힌 글꼴은 WOFF로 변환 | ZIP 읽기, 파일 쓰기 |
+| `bundle.py`, `viewer/` | HTML 조립, 파일 하나로 합치기, 뷰어 | 파일 쓰기 |
+| `browser_entry.py` | 웹 변환기의 진입점. 요약을 JSON으로 돌려준다 | 파일 쓰기 |
+| `logger.py` | 로그, 통계, 보고서 | 파일 쓰기 |
+| `convert_pptx_to_html_v2.py` | 명령줄, 슬라이드 순회, 요소별 HTML 생성 | 전체 조율 |
 
-**핵심 메서드:**
-- `convert()`: 메인 변환 프로세스
-- `process_slide()`: 단일 슬라이드 처리
-- `generate_html()`: 최종 HTML 생성
-- `extract_shape_position/fill/border()`: 도형 속성 추출
+## 서식 상속
 
-**의존성:**
-- `logger.ConversionLogger`
-- `chart_extractor.ChartExtractor`
-- `shape_geometry.ShapeGeometryConverter`
-- `smartart_parser.SmartArtParser`
-- `animation_handler.AnimationHandler`
+PowerPoint 텍스트는 대부분 서식을 직접 갖지 않는다. 아래 순서로 겹쳐서 값이 정해지며 뒤의 층이 앞의 층을 덮는다.
 
-### 2. Logging System (`logger.py`)
+1. 프레젠테이션 기본 텍스트 스타일
+2. 마스터의 제목, 본문, 기타 스타일(`p:txStyles`)
+3. 마스터 플레이스홀더, 레이아웃 플레이스홀더
+4. 도형 스타일(`p:style`)의 `a:fontRef`: 글꼴과 글자색. `idx="none"`이면 색만 정하고, 제목은 `minor`여도 제목 글꼴을 유지한다
+5. 도형 자신의 `a:lstStyle`
+6. 문단 속성(`a:pPr`), 글자 속성(`a:rPr`)
 
-**책임:**
-- 변환 프로세스 로깅
-- 통계 수집 (슬라이드, 차트, 도형 등)
-- 에러 및 경고 추적
-- 요약 리포트 생성
+글꼴, 색, 크기, 굵기가 모두 이 순서를 따른다(`placeholders.py`의 `list_styles`). 어느 층도 글꼴을 정하지 않으면 테마 글꼴을 쓴다. 표 스타일은 프레젠테이션 기본 텍스트 스타일보다 강하고 셀 자신의 서식보다 약하다. 링크는 테마의 링크 색을 쓰되, 글자 자신이나 도형 스타일이 정한 색이 있으면 그 색을 쓴다.
 
-**핵심 클래스:**
-```python
-class ConversionLogger:
-    def info(message)          # 정보 로그
-    def warning(message)       # 경고 로그
-    def error(message, exc)    # 에러 로그
-    def increment_chart()      # 차트 카운터 증가
-    def get_summary()          # 통계 요약
-    def print_summary()        # 콘솔 출력
-```
+위치와 채우기, 선도 같은 방식으로 상속한다. 도형 스타일(`p:style`)이 있는 도형은 더 먼 상위의 채우기, 선, 효과를 물려받지 않는다.
 
-**로그 레벨:**
-- DEBUG: 상세 디버깅 정보
-- INFO: 진행 상황
-- WARNING: 경고 (변환 계속)
-- ERROR: 에러 (변환 계속 시도)
-- CRITICAL: 치명적 에러 (변환 중단)
+테마 색 이름은 마스터의 `p:clrMap`과 슬라이드의 재정의를 거쳐 실제 색이 된다. `tint`와 `shade`는 선형 빛 세기에서 섞는다.
 
-### 3. Chart Extractor (`chart_extractor.py`)
+## 좌표
 
-**책임:**
-- PowerPoint 차트 XML 파싱
-- 차트 데이터 추출 (카테고리, 값, 시리즈)
-- Chart.js 설정 생성
-- HTML Canvas 엘리먼트 생성
+`1px = 914400 / 96 EMU`로 고정한다. 위치와 크기는 반드시 `emu_to_layout_px()`로 바꾼다. `dpi` 인자는 이전 호출과의 호환을 위해 받기만 하고 쓰지 않는다. 그림은 원본 파일을 그대로 복사한다.
 
-**지원 차트 타입:**
-- Bar (2D/3D)
-- Line (2D/3D)
-- Pie (2D/3D)
-- Doughnut
-- Area
-- Scatter
-- Radar
-- Bubble
+사각형, 글상자, 그림의 테두리는 `_rectangle_edge()`가 `.ppt-edge` 요소로 따로 그린다. 선의 가운데가 도형 가장자리에 온다. 도형 자신에 CSS `border`를 주면 선 굵기만큼 글상자가 좁아져 줄바꿈이 달라지므로 쓰지 않는다.
 
-**핵심 메서드:**
-```python
-def extract_chart_from_graphic_frame(graphic_frame, slide_rels_path)
-def _parse_chart_xml(chart_path)
-def _extract_chart_data(plot_area, chart_type)
-def generate_chartjs_html(chart_config, chart_id, position, ...)
-```
+## 뷰어
 
-**Chart.js 통합:**
-- CDN에서 Chart.js 4.4.1 로드
-- 차트별 고유 ID 생성
-- 반응형 캔버스 컨테이너
-- 데이터 기반 렌더링
+`viewer/viewer.css`와 `viewer/viewer.js`가 화면과 동작을 모두 맡는다. 차트는 `viewer/chart_labels.js`의 `drawChart()`가 그리고, `bundle.py`가 이 파일을 `viewer.js` 앞에 붙여 한 파일로 내보낸다. 덱마다 다른 값은 CSS 변수로만 전달한다.
 
-### 4. Shape Geometry Converter (`shape_geometry.py`)
+- 차트 설정은 `<canvas data-chart-config>`에 들어 있고, 슬라이드를 처음 열 때 그린다. 그리지 못하면 canvas 안의 표를 보여 준다.
+- 차트의 글자는 이 차례로 지킨다. 숫자는 온전하게 쓰거나 뺀다. 그림 영역은 캔버스 너비와 높이의 35% 이상이다(원형과 방사형은 반지름이 짧은 변의 25% 이상). 이름은 Chart.js가 놓고, 길면 …으로 줄인다. 데이터 레이블은 배치가 끝난 그림 위에 놓고, 겹치지 않는 자리가 없으면 뺀다.
+- 그림 영역이 모자라면 글자를 12px로 줄여 한 번 더 그린다. 그래도 모자라면 표를 보여 준다.
+- 빠진 내용은 툴팁과 차트마다 있는 View data 단추의 표에서 읽는다. 표는 `chart_extractor.py`의 `chart_table()`이 만든다. 축 제목에는 단위가 있으므로 `axis_titles()`가 전체 글자를 표 제목 아래에 적는다.
+- 차트 그룹마다 자기 축이 있다(`c:axId`). 항목 축을 지우지 않은 쌍이 주 축이다(`_main_group()`). 둘 다 지웠거나 둘 다 보이면 `c:plotArea`에 먼저 적힌 쌍을 쓴다. 그룹이 적힌 순서는 축을 정하지 않고, 시리즈와 범례의 순서로만 남는다.
+- 덱에 보이는 두 번째 값 축은 오른쪽(`y1`)에, 가로 막대에서는 위(`x1`)에 놓는다. 덱이 지운 두 번째 값 축의 시리즈는 주 축의 눈금을 함께 쓰고, 그 눈금은 함께 쓰는 모든 시리즈로 정한다(`_own_axes()`).
+- 이 두 규칙으로 정해지지 않는 조합은 짐작해서 그리지 않는다(`_has_unclear_axes()`). 설정에 `tableOnly`를 넣어 표를 보여 주고, 변환 보고서에 알린다.
+- 산점도는 덱에 보이는 두 번째 X축도 `x1`에 그린다. 두 번째 항목 축은 그리지 않고 제목과 이름을 표 제목 아래에 적으며, 변환 보고서에 알린다.
+- 애니메이션은 `.slide.active`가 될 때마다 다시 재생한다. 동작 줄이기 설정을 따른다.
+- 현재 슬라이드는 주소의 `?slide=n`에 남는다. `window.showSlide(index)`로도 이동할 수 있다.
 
-**책임:**
-- DrawingML 커스텀 지오메트리 파싱
-- SVG 경로 변환
-- 프리셋 도형 지원
-- SVG HTML 생성
-
-**경로 명령 매핑:**
-```
-DrawingML     →    SVG
-moveTo        →    M (MoveTo)
-lnTo          →    L (LineTo)
-cubicBezTo    →    C (Cubic Bezier)
-quadBezTo     →    Q (Quadratic Bezier)
-close         →    Z (Close Path)
-```
-
-**프리셋 도형:**
-- 기본: 직사각형, 타원, 삼각형, 다이아몬드
-- 화살표: 좌, 우, 상, 하, 양방향
-- 플로우차트: 프로세스, 결정, 데이터, 터미네이터
-- 다각형: 오각형, 육각형, 팔각형
-- 별 모양
-
-### 5. SmartArt Parser (`smartart_parser.py`)
-
-**책임:**
-- SmartArt 데이터 XML 파싱
-- 노드 계층 구조 추출
-- 텍스트 컨텐츠 추출
-- HTML 계층 구조 생성
-
-**제한사항:**
-- 시각적 레이아웃은 근사화
-- 텍스트 컨텐츠만 완전 추출
-- 복잡한 다이어그램은 단순화
-
-**출력 형식:**
-```html
-<div class="smartart-container">
-  📄 문서 노드 (최상위)
-  ▸ 프레젠테이션 노드 (중간)
-    • 일반 노드
-</div>
-```
-
-### 6. Animation Handler (`animation_handler.py`)
-
-**책임:**
-- PowerPoint 애니메이션 추출
-- CSS 키프레임 생성
-- JavaScript 시퀀싱
-- 그림자 및 반사 효과
-
-**지원 애니메이션:**
-- Appear / Fade In / Fade Out
-- Fly In / Fly Out (방향별)
-- Wipe / Split
-- Grow / Shrink / Zoom
-- Rotate / Swivel
-- Bounce
-
-**CSS 애니메이션 예:**
-```css
-@keyframes fadeIn {
-    from { opacity: 0; }
-    to { opacity: 1; }
-}
-
-@keyframes slideInLeft {
-    from {
-        opacity: 0;
-        transform: translateX(-100%);
-    }
-    to {
-        opacity: 1;
-        transform: translateX(0);
-    }
-}
-```
-
-**그림자 효과:**
-- XML에서 속성 추출 (블러, 거리, 방향, 색상)
-- CSS `box-shadow` 변환
-- 알파 채널 지원
-
-## Data Flow
-
-### Conversion Process Flow
+## 웹 변환기
 
 ```
-1. 초기화
-   ├─ PPTX 파일 열기 (ZipFile)
-   ├─ 로거 초기화
-   ├─ 모듈 인스턴스 생성
-   └─ 슬라이드 크기 추출
-
-2. 슬라이드 순회
-   For each slide:
-   ├─ 슬라이드 XML 파싱
-   ├─ 배경 추출
-   ├─ 애니메이션 추출
-   │
-   ├─ 도형 처리
-   │  ├─ 일반 도형 (p:sp)
-   │  │  ├─ 위치/크기/회전
-   │  │  ├─ 채우기/테두리
-   │  │  ├─ 텍스트 및 서식
-   │  │  ├─ 하이퍼링크
-   │  │  ├─ 커스텀 지오메트리
-   │  │  ├─ 그림자/반사
-   │  │  └─ 이미지/비디오/오디오
-   │  │
-   │  └─ 그래픽 프레임 (p:graphicFrame)
-   │     ├─ 차트 → ChartExtractor
-   │     ├─ 테이블 → 기존 로직
-   │     └─ SmartArt → SmartArtParser
-   │
-   └─ 슬라이드 데이터 저장
-
-3. HTML 생성
-   ├─ 슬라이드별 HTML 생성
-   │  ├─ 배경 스타일
-   │  ├─ 요소 HTML
-   │  │  ├─ 차트 → Chart.js Canvas
-   │  │  ├─ 커스텀 도형 → SVG
-   │  │  ├─ SmartArt → 계층 구조
-   │  │  └─ 기타 → DIV/TABLE
-   │  └─ 애니메이션 스크립트
-   │
-   ├─ CSS 스타일 추가
-   │  ├─ 레이아웃 스타일
-   │  ├─ 애니메이션 키프레임
-   │  └─ 반응형 미디어 쿼리
-   │
-   ├─ JavaScript 추가
-   │  ├─ 슬라이드 네비게이션
-   │  ├─ 차트 초기화
-   │  └─ 애니메이션 트리거
-   │
-   └─ 파일 출력
-
-4. 리포트 생성
-   ├─ 통계 수집
-   ├─ 경고/에러 요약
-   └─ 마크다운 리포트 저장
+index.html ─ converter.js ──postMessage──▶ convert-worker.js ─▶ Pyodide ─▶ browser_entry.py
+                  │                                                   (converter.zip = scripts/ 사본)
+                  └─▶ preview.html (격리된 iframe): 변환 결과 미리 보기
 ```
 
-## Error Handling Strategy
+- 덱은 브라우저 탭의 메모리에서만 처리한다. 네트워크로 받는 것은 Pyodide(jsDelivr)와 `converter.zip`이고, `ppt/fontTable.xml`이 있는 덱이면 `fonttools`를 더 받는다.
+- 변환은 Web Worker에서 실행하므로 화면이 멈추지 않는다. 취소하면 작업자를 종료한다.
+- 미리 보기는 `sandbox` iframe에서 열리고, `preview.html`의 콘텐츠 보안 정책이 외부 요청을 막는다.
+- `scripts/`를 고치면 `python tools/build_site.py`로 `docs/converter.zip`과 견본 결과를 다시 만든다. `tests/test_site.py`가 두 버전이 같은지 검사한다.
 
-### Graceful Degradation
+## 오류 처리
 
-```python
-try:
-    # Phase 2 기능 시도 (차트, 커스텀 도형 등)
-    chart = extract_chart(...)
-except Exception as e:
-    logger.warning("Chart extraction failed", exception=e)
-    # 변환 계속 진행, 차트는 스킵
+- 파일을 열 수 없으면 `InputError`에 이유를 담아 바로 끝낸다.
+- 요소 하나가 실패하면 그 요소만 건너뛰고 기록한다. 변환은 계속한다.
+- 건너뛴 도형, 차트, 그림은 경고로 남아 `<덱>_report.md`와 웹 변환기의 확인 목록에 나온다.
+
+## 보안
+
+- 텍스트와 속성은 `html.escape`로 처리한다.
+- 링크는 허용한 스킴(`http`, `https`, `mailto`, `tel`, `ftp`, `sms`)만 남긴다.
+- ZIP 안의 대상 경로는 패키지 밖으로 나갈 수 없다.
+
+## 테스트
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests
 ```
 
-### Error Levels
-
-1. **정보 (INFO)**: 정상 작동
-2. **경고 (WARNING)**: 일부 기능 실패, 변환 계속
-3. **에러 (ERROR)**: 요소 처리 실패, 슬라이드 계속
-4. **치명적 (CRITICAL)**: 변환 중단
-
-### Fallback Mechanisms
-
-- **차트**: 데이터 추출 실패 시 빈 공간 또는 플레이스홀더
-- **커스텀 도형**: SVG 변환 실패 시 직사각형 폴백
-- **SmartArt**: 레이아웃 실패 시 텍스트만 표시
-- **애니메이션**: 추출 실패 시 정적 렌더링
-
-## Performance Optimizations
-
-### Caching
-
-```python
-# 관계 파일 캐싱 (반복 읽기 방지)
-self.rels_cache = {}
-
-def get_relationships(rels_path):
-    if rels_path in self.rels_cache:
-        return self.rels_cache[rels_path]
-    # ... 파일 읽기 및 캐싱
-```
-
-### Lazy Loading
-
-- Chart.js는 CDN에서 로드 (번들 크기 감소)
-- 이미지는 assets 폴더에 분리
-
-### DPI Configuration
-
-```python
-# 기본값: 150 DPI (품질과 성능 균형)
-# 옵션: 72 (빠름), 96 (표준), 150 (기본), 300 (고품질)
-converter = EnhancedPPTXToHTMLV2(pptx_path, dpi=150)
-```
-
-## Security Considerations
-
-### Input Validation
-
-- PPTX 파일 존재 확인
-- ZIP 파일 유효성 검증
-- XML 파싱 에러 처리
-
-### Output Sanitization
-
-```python
-def _escape_html(text):
-    return (text
-            .replace('&', '&amp;')
-            .replace('<', '&lt;')
-            .replace('>', '&gt;')
-            .replace('"', '&quot;')
-            .replace("'", '&#39;'))
-```
-
-### Path Traversal Prevention
-
-```python
-# 상대 경로 정규화
-media_path = f"ppt/{target.replace('..', '').lstrip('/')}"
-```
-
-## Testing Strategy
-
-### Unit Tests
-
-```python
-# logger 테스트
-def test_logger_increment():
-    logger = ConversionLogger()
-    logger.increment_chart()
-    assert logger.stats['charts_extracted'] == 1
-
-# chart extractor 테스트
-def test_chart_type_detection():
-    extractor = ChartExtractor(zip_ref, logger)
-    chart_type = extractor._detect_chart_type(chart_xml)
-    assert chart_type == 'barChart'
-```
-
-### Integration Tests
-
-```python
-# 전체 변환 테스트
-def test_full_conversion():
-    converter = EnhancedPPTXToHTMLV2('sample.pptx', 'output/')
-    result = converter.convert()
-    assert result.exists()
-    assert (result.parent / 'assets').exists()
-```
-
-### Test Coverage Goals
-
-- Unit Tests: 80%+ 코드 커버리지
-- Integration Tests: 주요 기능 플로우
-- Sample Files: 다양한 프레젠테이션 타입
-
-## Future Enhancements (Phase 3)
-
-### Planned Features
-
-1. **향상된 애니메이션**
-   - 더 많은 애니메이션 타입
-   - 순차 애니메이션
-   - 모션 경로
-
-2. **폰트 임베딩**
-   - 커스텀 폰트 추출
-   - Web fonts 변환
-   - 폰트 폴백 체인
-
-3. **3D 효과**
-   - CSS 3D transforms
-   - Perspective 효과
-
-4. **성능 개선**
-   - 병렬 처리
-   - 증분 렌더링
-   - 메모리 최적화
-
-### Extension Points
-
-- **플러그인 시스템**: 커스텀 변환 로직
-- **템플릿 엔진**: HTML 출력 커스터마이징
-- **API 서버**: 웹 서비스로 노출
-
-## Deployment
-
-### Production Checklist
-
-- [ ] Dependencies 설치 (`pip install -r requirements.txt`)
-- [ ] Python 3.7+ 확인
-- [ ] Chart.js CDN 접근성 확인
-- [ ] 출력 디렉토리 쓰기 권한 확인
-- [ ] 로그 파일 경로 설정
-- [ ] DPI 설정 (기본값 150)
-- [ ] 테스트 실행
-- [ ] 샘플 프레젠테이션 변환 테스트
-
-### Monitoring
-
-```python
-# 로그 파일 모니터링
-tail -f output/conversion.log
-
-# 리포트 확인
-cat output/presentation_report.md
-```
-
-## Conclusion
-
-Phase 2 아키텍처는 모듈화, 확장성, 안정성을 중심으로 설계되었습니다. 각 모듈은 단일 책임을 가지며, 명확한 인터페이스를 통해 상호작용합니다. 포괄적인 로깅과 에러 처리를 통해 프로덕션 환경에서 안정적으로 운영될 수 있습니다.
+규칙 모듈은 XML 조각으로, 전체 변환은 `docs/demo/sample-deck.pptx`로 검사한다. 견본 덱은 `tools/build_demo_deck.py`가 만들고 숫자는 모두 지어낸 것이다.

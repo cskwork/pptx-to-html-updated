@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data:; font-src data:">
+<meta name="robots" content="noindex">
+<title>Converted deck preview</title>
+<script>
+// 격리된 틀이다. 변환된 덱은 위의 정책 안에서만 실행되고 네트워크를 쓸 수 없다.
+window.addEventListener('message', event => {
+  if (event.source !== window.parent || typeof event.data !== 'string') return;
+  document.open();
+  document.write(event.data);
+  document.close();
+}, { once: true });
+</script>
+</head>
+<body></body>
+</html>

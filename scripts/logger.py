@@ -58,6 +58,9 @@ class ConversionLogger:
             file_handler.setFormatter(file_formatter)
             self.logger.addHandler(file_handler)
 
+        # 처리 중인 슬라이드. 번호를 모르는 모듈의 경고에도 어느 슬라이드인지 붙인다
+        self.current_slide: Optional[int] = None
+
         # 통계 수집
         self.stats = {
             'slides_processed': 0,
@@ -85,14 +88,18 @@ class ConversionLogger:
 
     def warning(self, message: str, slide_num: Optional[int] = None, exception: Optional[Exception] = None):
         """경고 로그"""
+        slide_num = slide_num or self.current_slide
         warning_msg = f"[Slide {slide_num}] {message}" if slide_num else message
         if exception:
             warning_msg += f" - {type(exception).__name__}: {str(exception)}"
+        if warning_msg in self.stats['warnings']:
+            return  # 같은 슬라이드의 같은 문제는 한 번만 알린다
         self.logger.warning(warning_msg)
         self.stats['warnings'].append(warning_msg)
 
     def error(self, message: str, exception: Optional[Exception] = None, slide_num: Optional[int] = None):
         """에러 로그"""
+        slide_num = slide_num or self.current_slide
         error_msg = f"[Slide {slide_num}] {message}" if slide_num else message
         if exception:
             error_msg += f" - {type(exception).__name__}: {str(exception)}"
@@ -249,23 +256,3 @@ class ConversionLogger:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text('\n'.join(report_lines), encoding='utf-8')
         self.info(f"Detailed report saved to: {output_path}")
-
-
-# === 싱글톤 로거 인스턴스 ===
-_global_logger: Optional[ConversionLogger] = None
-
-
-def get_logger(log_file: Optional[Path] = None, console_level: LogLevel = LogLevel.INFO) -> ConversionLogger:
-    """전역 로거 인스턴스 가져오기 (싱글톤 패턴)"""
-    global _global_logger
-
-    if _global_logger is None:
-        _global_logger = ConversionLogger(log_file, console_level)
-
-    return _global_logger
-
-
-def reset_logger():
-    """전역 로거 리셋 (테스트용)"""
-    global _global_logger
-    _global_logger = None

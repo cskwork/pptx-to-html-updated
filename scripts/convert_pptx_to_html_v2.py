@@ -2,21 +2,14 @@
 """
 Enhanced PowerPoint to HTML Converter - Phase 2
 생성일: 2025-01-21
-설명: Chart.js, 커스텀 도형, SmartArt, 애니메이션을 지원하는 고급 변환기
-
-Phase 2 Features:
-- Chart rendering with Chart.js
-- Custom shape geometries (SVG)
-- SmartArt text extraction
-- Animation preservation (CSS/JavaScript)
-- Shadow and reflection effects
-- 150 DPI image export
-- Comprehensive logging and error handling
+설명: .pptx의 OOXML을 직접 읽어 브라우저용 HTML/CSS/JS 묶음으로 변환
 """
 
+import argparse
 import sys
 import zipfile
 import re
+from collections import Counter
 from pathlib import Path
 import colorsys
 import json
@@ -25,35 +18,83 @@ import math
 from typing import Dict, List, Tuple, Optional
 import xml.etree.ElementTree as ET
 
+# 패키지로 불러와도(from scripts...) 형제 모듈을 찾을 수 있어야 한다
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 # 모듈 임포트
-from logger import ConversionLogger, get_logger, LogLevel
-from chart_extractor import ChartExtractor
-from shape_geometry import ShapeGeometryConverter
-from smartart_parser import SmartArtParser
-from animation_handler import AnimationHandler
-from font_manager import FontManager
+from logger import ConversionLogger, LogLevel
+from animation_handler import AnimationHandler, animation_css, shadow_css
+from bundle import build_page, build_stylesheet, viewer_script, vendor_chart_script, write_single_file
+from chart_extractor import ChartExtractor, axis_titles, chart_name, chart_table
+from font_manager import FontManager, css_family_name
+from links import anchor_attributes, file_url, safe_external_url, slide_jump
+from package_paths import rels_path_for, resolve_target
+from placeholders import PlaceholderContext, base_type, placeholder_of
+from shape_geometry import ShapeGeometryConverter, svg_gradient
+from smartart_parser import extract_nodes, render_nodes
+from text_styles import autofit_scale, level_layers, merge_layers, readable_bullet
+from theme import (
+    GRID_TABLE_STYLE, NO_TABLE_STYLE, PRESET_COLORS, Theme, builtin_table_style, color_map_override, hex_color
+)
+
+REL_NS = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+
+# 확장자 → (HTML MIME, 브라우저 재생 가능 여부)
+MEDIA_TYPES = {
+    '.mp4': ('video/mp4', True), '.m4v': ('video/mp4', True), '.webm': ('video/webm', True),
+    '.mov': ('video/quicktime', True), '.avi': ('video/x-msvideo', False), '.wmv': ('video/x-ms-wmv', False),
+    '.mp3': ('audio/mpeg', True), '.m4a': ('audio/mp4', True), '.wav': ('audio/wav', True),
+    '.ogg': ('audio/ogg', True), '.wma': ('audio/x-ms-wma', False), '.mid': ('audio/midi', False),
+}
+UNSUPPORTED_IMAGES = {'.emf', '.wmf', '.tif', '.tiff', '.wdp'}
+
+
+class InputError(Exception):
+    """변환을 시작할 수 없는 입력. 메시지를 사용자에게 그대로 보여 준다."""
+
+
+def check_presentation(path: Path) -> None:
+    """변환 전에 파일 종류를 확인하고 이유가 담긴 InputError를 던진다"""
+    if not path.is_file():
+        raise InputError(f"File not found: {path}")
+    with path.open('rb') as stream:
+        signature = stream.read(8)
+    if signature == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1':
+        raise InputError("This is an old .ppt file or a password-protected deck. "
+                         "Open it in PowerPoint, remove the password if there is one, and save it as .pptx.")
+    try:
+        with zipfile.ZipFile(path) as package:
+            names = set(package.namelist())
+    except (zipfile.BadZipFile, OSError):
+        raise InputError("This file is not a PowerPoint .pptx deck, or it is damaged.")
+    if 'ppt/presentation.xml' not in names:
+        raise InputError("This file has no PowerPoint slides in it. Choose a .pptx deck.")
 
 
 class EnhancedPPTXToHTMLV2:
     """Phase 2 기능을 포함한 향상된 PPTX to HTML 변환기"""
 
-    def __init__(self, pptx_path, output_dir=None, dpi=150, log_file=None):
+    def __init__(self, pptx_path, output_dir=None, dpi=150, log_file=None, skip_hidden=False,
+                 on_progress=None):
         """
         Args:
             pptx_path: PPTX 파일 경로
             output_dir: 출력 디렉토리 (기본값: PPTX 파일과 같은 위치)
-            dpi: 이미지 DPI (기본값: 150, 기존 72에서 향상)
+            dpi: 이전 버전 호환용. 그림은 항상 원본 해상도로 복사하므로 결과가 달라지지 않는다.
             log_file: 로그 파일 경로 (옵션)
+            skip_hidden: PowerPoint에서 숨긴 슬라이드를 결과에서 뺀다
+            on_progress: 슬라이드마다 (번호, 전체 장수)로 부르는 함수 (옵션)
         """
         self.pptx_path = Path(pptx_path)
         self.output_dir = Path(output_dir) if output_dir else self.pptx_path.parent
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.image_dpi = dpi
+        self.skip_hidden = skip_hidden
+        self.on_progress = on_progress or (lambda number, total: None)
         self.layout_dpi = 96  # 브라우저 렌더링을 위한 고정 DPI
 
         # 로거 초기화
-        self.logger = get_logger(log_file, LogLevel.INFO)
-        self.logger.info(f"Initializing Enhanced PPTX Converter (layout DPI: {self.layout_dpi}, image DPI: {dpi})")
+        self.logger = ConversionLogger(Path(log_file) if log_file else None, LogLevel.INFO)
 
         self.slides_data = []
         self.slide_size = {'width': 10080000, 'height': 7560000}  # 기본 16:9 EMU
@@ -76,16 +117,21 @@ class EnhancedPPTXToHTMLV2:
         # 차트 카운터
         self.chart_counter = 0
         self.z_index_counter = 1
-        self.theme_colors = self._default_theme_colors()
-        self.theme_fonts = self._default_theme_fonts()
+        self.slide_number = 0
+        self.slide_count = 0
+        self.slide_numbers: Dict[str, int] = {}
+        self.theme = Theme()
+        self.theme_colors = self.theme.colors()
+        self.theme_fonts = self.theme.fonts
         self.theme_line_widths: List[float] = []
+        self.theme_cache: Dict[str, Theme] = {}
+        self.part_cache: Dict[str, Optional[ET.Element]] = {}
+        self.media_cache: Dict[str, str] = {}
+        self.default_text_style: Optional[ET.Element] = None
+        self.placeholders = PlaceholderContext()
+        self.languages: Counter = Counter()
         self.font_stacks: Dict[str, str] = {}
         self.table_styles: Dict[str, ET.Element] = {}
-        self.theme_background_fills: List[Dict] = []
-        self.layout_background_cache: Dict[str, Optional[Dict]] = {}
-        self.master_background_cache: Dict[str, Optional[Dict]] = {}
-        self.layout_placeholder_cache: Dict[str, Dict[Tuple[str, str, str, str], Dict]] = {}
-        self.master_placeholder_cache: Dict[str, Dict[Tuple[str, str, str, str], Dict]] = {}
 
     # === 유틸리티 메서드 ===
 
@@ -104,29 +150,6 @@ class EnhancedPPTXToHTMLV2:
         self.z_index_counter += 1
         return value
 
-    @staticmethod
-    def _default_theme_colors() -> Dict[str, str]:
-        """테마 컬러 기본값 초기화"""
-        return {
-            'tx1': '#000000',
-            'tx2': '#000000',
-            'bg1': '#FFFFFF',
-            'bg2': '#FFFFFF',
-            'accent1': '#4472C4',
-            'accent2': '#ED7D31',
-            'accent3': '#A5A5A5',
-            'accent4': '#FFC000',
-            'accent5': '#5B9BD5',
-            'accent6': '#70AD47',
-            'hlink': '#0563C1',
-            'folHlink': '#954F72'
-        }
-
-    @staticmethod
-    def _default_theme_fonts() -> Dict[str, str]:
-        """테마 폰트 기본값 초기화"""
-        return {'major': 'Calibri Light', 'minor': 'Calibri'}
-
     def _resolve_typeface(self, typeface: Optional[str]) -> Optional[str]:
         """+mj-lt / +mn-lt 테마 참조를 실제 폰트 이름으로 치환"""
         if not typeface:
@@ -137,71 +160,42 @@ class EnhancedPPTXToHTMLV2:
             return self.theme_fonts.get('minor')
         return typeface
 
-    def _load_theme(self, zip_ref):
-        """프레젠테이션 테마 컬러/폰트 및 배경 스타일 로드"""
-        try:
-            pres_rels = ET.fromstring(zip_ref.read('ppt/_rels/presentation.xml.rels'))
-        except KeyError:
-            return
+    def _part(self, zip_ref, path: Optional[str]) -> Optional[ET.Element]:
+        """패키지 파트를 한 번만 파싱한다"""
+        if path is None:
+            return None
+        if path not in self.part_cache:
+            try:
+                self.part_cache[path] = ET.fromstring(zip_ref.read(path))
+            except (KeyError, ET.ParseError) as exc:
+                self.logger.warning(f"Could not read {path}", exception=exc)
+                self.part_cache[path] = None
+        return self.part_cache[path]
 
-        theme_path = None
-        for rel in pres_rels.findall('.//rel:Relationship', self.ns):
-            rel_type = rel.get('Type', '')
-            if rel_type.endswith('/theme'):
-                target = rel.get('Target')
-                if target:
-                    theme_path = f"ppt/{target.replace('..', '').lstrip('/')}"
-                    break
+    def _related_part(self, zip_ref, part_path: Optional[str], kind: str) -> Optional[str]:
+        """파트에 연결된 첫 번째 '/kind' 관계의 경로"""
+        if part_path is None or rels_path_for(part_path) not in zip_ref.NameToInfo:
+            return None
+        rels = self.get_relationships(zip_ref, rels_path_for(part_path))
+        for rel in (rels if rels is not None else ()):
+            if rel.get('Type', '').endswith(f'/{kind}') and rel.get('Target'):
+                return resolve_target(rels_path_for(part_path), rel.get('Target'))
+        return None
 
-        if not theme_path:
-            return
+    def _apply_theme(self, zip_ref, master_path: Optional[str], *parts: Optional[ET.Element]) -> Optional[str]:
+        """마스터의 테마를 현재 테마로 삼고 색 대응표를 적용한다. 테마 경로를 돌려준다."""
+        theme_path = (self._related_part(zip_ref, master_path, 'theme')
+                      or self._related_part(zip_ref, 'ppt/presentation.xml', 'theme'))
+        if theme_path not in self.theme_cache:
+            self.theme_cache[theme_path] = Theme(self._part(zip_ref, theme_path))
+        self.theme = self.theme_cache[theme_path]
 
-        try:
-            theme_xml = ET.fromstring(zip_ref.read(theme_path))
-        except KeyError:
-            return
-
-        clr_scheme = theme_xml.find('.//a:themeElements/a:clrScheme', self.ns)
-        if clr_scheme is not None:
-            for color_child in clr_scheme:
-                name = self._strip_namespace(color_child.tag)
-                resolved = self._resolve_color(color_child, self.theme_colors)
-                if resolved:
-                    self.theme_colors[name] = resolved
-
-        for scheme_key, element_name in (('major', 'majorFont'), ('minor', 'minorFont')):
-            latin = theme_xml.find(f'.//a:themeElements/a:fontScheme/a:{element_name}/a:latin', self.ns)
-            if latin is not None and latin.get('typeface'):
-                self.theme_fonts[scheme_key] = latin.get('typeface')
-
-        ln_style_lst = theme_xml.find('.//a:themeElements/a:fmtScheme/a:lnStyleLst', self.ns)
-        if ln_style_lst is not None:
-            self.theme_line_widths = [
-                self.emu_to_layout_px(int(ln.get('w', 0))) for ln in ln_style_lst.findall('a:ln', self.ns)
-            ]
-
-        bg_fill_lst = theme_xml.find('.//a:themeElements/a:fmtScheme/a:bgFillStyleLst', self.ns)
-        background_fills: List[Dict] = []
-        if bg_fill_lst is not None:
-            for fill in bg_fill_lst:
-                tag = self._strip_namespace(fill.tag)
-                if tag == 'solidFill':
-                    background_fills.append({
-                        'type': 'solid',
-                        'color': self.color_to_hex(fill)
-                    })
-                elif tag == 'gradFill':
-                    stops = []
-                    for gs in fill.findall('.//a:gs', self.ns):
-                        pos = float(gs.get('pos', 0)) / 100000
-                        color = self.color_to_hex(gs)
-                        stops.append((pos, color))
-                    background_fills.append({
-                        'type': 'gradient',
-                        'stops': stops
-                    })
-        if background_fills:
-            self.theme_background_fills = background_fills
+        master_xml = self._part(zip_ref, master_path)
+        master_map = master_xml.find('p:clrMap', self.ns) if master_xml is not None else None
+        self.theme_colors = self.theme.colors(master_map, *(color_map_override(part) for part in parts))
+        self.theme_fonts = self.theme.fonts
+        self.theme_line_widths = [self.emu_to_layout_px(w) for w in self.theme.line_widths_emu]
+        return theme_path
 
     def color_to_hex(self, color_elem) -> str:
         """색상 엘리먼트를 hex 코드로 변환"""
@@ -215,6 +209,15 @@ class EnhancedPPTXToHTMLV2:
     def _clamp_color(value: float) -> int:
         """0-255 범위로 색상 값 클램프"""
         return max(0, min(255, int(round(value))))
+
+    @staticmethod
+    def _to_linear(channel: float) -> float:
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+    @staticmethod
+    def _to_srgb(channel: float) -> float:
+        channel = min(1.0, max(0.0, channel))
+        return channel * 12.92 if channel <= 0.0031308 else 1.055 * channel ** (1 / 2.4) - 0.055
 
     def _apply_color_modifiers(self, base_hex: str, modifier_elem: ET.Element) -> str:
         """색상 수정 요소(lumMod, hueOff, tint 등)를 문서 순서대로 적용"""
@@ -252,17 +255,11 @@ class EnhancedPPTXToHTMLV2:
                 elif tag == 'lumOff':
                     lum = lum + raw_val / 100000
                 r, g, b = colorsys.hls_to_rgb(hue, min(1.0, max(0.0, lum)), min(1.0, max(0.0, sat)))
-            elif tag == 'tint':
-                # 10% tint = 원본 10% + 흰색 90%
+            elif tag in ('tint', 'shade'):
+                # 흰색/검은색과의 혼합은 sRGB가 아니라 선형 빛 세기에서 계산한다
                 ratio = raw_val / 100000
-                r = r * ratio + (1 - ratio)
-                g = g * ratio + (1 - ratio)
-                b = b * ratio + (1 - ratio)
-            elif tag == 'shade':
-                ratio = raw_val / 100000
-                r *= ratio
-                g *= ratio
-                b *= ratio
+                white = 1 - ratio if tag == 'tint' else 0.0
+                r, g, b = (self._to_srgb(self._to_linear(c) * ratio + white) for c in (r, g, b))
             elif tag == 'alpha':
                 alpha = raw_val / 100000
             elif tag == 'alphaOff':
@@ -283,8 +280,7 @@ class EnhancedPPTXToHTMLV2:
         # 직접 SRGB 값
         srgb = color_elem.find('.//a:srgbClr', self.ns)
         if srgb is not None and srgb.get('val'):
-            base = srgb.get('val')
-            return self._apply_color_modifiers(base, srgb)
+            return self._apply_color_modifiers(hex_color(srgb.get('val')), srgb)
 
         # 테마 색상
         scheme = color_elem.find('.//a:schemeClr', self.ns)
@@ -297,217 +293,15 @@ class EnhancedPPTXToHTMLV2:
         # 시스템 색상
         sys_clr = color_elem.find('.//a:sysClr', self.ns)
         if sys_clr is not None:
-            last = sys_clr.get('lastClr', '000000')
-            return self._apply_color_modifiers(last, sys_clr)
+            return self._apply_color_modifiers(hex_color(sys_clr.get('lastClr')), sys_clr)
 
         # 미리 설정된 색상
         prst = color_elem.find('.//a:prstClr', self.ns)
         if prst is not None and prst.get('val'):
-            base_hex = theme_map.get(prst.get('val'), '#000000')
+            base_hex = PRESET_COLORS.get(prst.get('val'), '#000000')
             return self._apply_color_modifiers(base_hex.lstrip('#'), prst)
 
         return None
-
-    # === 기존 메서드들 (PREVIOUS CODE에서 복사) ===
-
-    def _placeholder_key(self, ph_elem: ET.Element) -> Tuple[str, str, str, str]:
-        """플레이스홀더 식별 키 생성"""
-        ph_type = ph_elem.get('type', 'body')
-        ph_idx = ph_elem.get('idx', '')
-        ph_orient = ph_elem.get('orient', '')
-        ph_sz = ph_elem.get('sz', '')
-        return (ph_type or 'body', ph_idx or '', ph_orient or '', ph_sz or '')
-
-    def _get_xfrm_element(self, elem: Optional[ET.Element]) -> Optional[ET.Element]:
-        """요소에서 xfrm 엘리먼트 추출"""
-        if elem is None:
-            return None
-        tag = getattr(elem, 'tag', '')
-        if tag.endswith('}xfrm'):
-            return elem
-        return elem.find('a:xfrm', self.ns)
-
-    def _extract_transform_components(self, elem: Optional[ET.Element]) -> Dict[str, Optional[float]]:
-        """xfrm 요소에서 좌표/크기/회전 값을 추출"""
-        components: Dict[str, Optional[float]] = {
-            'x': None,
-            'y': None,
-            'width': None,
-            'height': None,
-            'rotation': None
-        }
-
-        xfrm = self._get_xfrm_element(elem)
-        if xfrm is None:
-            return components
-
-        off = xfrm.find('a:off', self.ns)
-        if off is not None:
-            x_val = off.get('x')
-            y_val = off.get('y')
-            try:
-                if x_val is not None:
-                    components['x'] = self.emu_to_layout_px(int(x_val))
-                if y_val is not None:
-                    components['y'] = self.emu_to_layout_px(int(y_val))
-            except ValueError:
-                pass
-
-        ext = xfrm.find('a:ext', self.ns)
-        if ext is not None:
-            width_val = ext.get('cx')
-            height_val = ext.get('cy')
-            try:
-                if width_val is not None:
-                    components['width'] = self.emu_to_layout_px(int(width_val))
-                if height_val is not None:
-                    components['height'] = self.emu_to_layout_px(int(height_val))
-            except ValueError:
-                pass
-
-        rot = xfrm.get('rot')
-        if rot is not None:
-            try:
-                components['rotation'] = int(rot) / 60000
-            except ValueError:
-                components['rotation'] = None
-
-        return components
-
-    def _get_transform_source_for_element(self, element: ET.Element) -> Optional[ET.Element]:
-        """요소 유형에 따른 변환 소스 반환"""
-        tag = self._strip_namespace(element.tag)
-        if tag == 'graphicFrame':
-            xfrm = element.find('p:xfrm', self.ns)
-            if xfrm is not None:
-                return xfrm
-
-        sp_pr = element.find('p:spPr', self.ns)
-        if sp_pr is None:
-            sp_pr = element.find('pic:spPr', self.ns)
-        if sp_pr is not None:
-            xfrm = sp_pr.find('a:xfrm', self.ns)
-            return xfrm if xfrm is not None else sp_pr
-
-        xfrm = element.find('a:xfrm', self.ns)
-        if xfrm is not None:
-            return xfrm
-
-        return None
-
-    def _collect_placeholder_info(self, container: Optional[ET.Element]) -> Dict[Tuple[str, str, str, str], Dict]:
-        """주어진 spTree에서 플레이스홀더 정보를 수집"""
-        placeholders: Dict[Tuple[str, str, str, str], Dict] = {}
-        if container is None:
-            return placeholders
-
-        for child in container:
-            tag = self._strip_namespace(child.tag)
-            if tag in {'nvGrpSpPr', 'grpSpPr'}:
-                continue
-
-            ph_elem = child.find('.//p:nvPr/p:ph', self.ns)
-            if ph_elem is not None:
-                key = self._placeholder_key(ph_elem)
-                if key not in placeholders:
-                    transform_elem = self._get_transform_source_for_element(child)
-                    if transform_elem is not None:
-                        placeholders[key] = {
-                            'position': self.extract_shape_position(transform_elem),
-                            'tag': tag
-                        }
-
-            if tag == 'grpSp':
-                nested = self._collect_placeholder_info(child)
-                for nested_key, value in nested.items():
-                    placeholders.setdefault(nested_key, value)
-
-        return placeholders
-
-    def _get_layout_master_path(self, zip_ref, layout_path: str) -> Optional[str]:
-        """레이아웃에 연결된 마스터 경로 반환"""
-        layout_rels_path = layout_path.replace('slideLayouts/', 'slideLayouts/_rels/').replace('.xml', '.xml.rels')
-        rels_tree = self.get_relationships(zip_ref, layout_rels_path)
-        if rels_tree is None:
-            return None
-
-        for rel in rels_tree.findall('.//rel:Relationship', self.ns):
-            rel_type = rel.get('Type', '')
-            if rel_type.endswith('/slideMaster'):
-                target = rel.get('Target')
-                if target:
-                    return f"ppt/{target.replace('..', '').lstrip('/')}"
-
-        return None
-
-    def _build_placeholder_context(self, zip_ref, slide_rels_path: str,
-                                   layout_path: Optional[str] = None) -> Dict[str, Dict]:
-        """슬라이드에 적용되는 레이아웃/마스터 플레이스홀더 맵 구성"""
-        context = {'layout': {}, 'master': {}}
-
-        if layout_path is None:
-            layout_path = self._get_related_slide_layout(zip_ref, slide_rels_path)
-        if layout_path:
-            if layout_path not in self.layout_placeholder_cache:
-                try:
-                    layout_xml = ET.fromstring(zip_ref.read(layout_path))
-                    sp_tree = layout_xml.find('.//p:cSld/p:spTree', self.ns)
-                    self.layout_placeholder_cache[layout_path] = self._collect_placeholder_info(sp_tree)
-                except Exception:
-                    self.layout_placeholder_cache[layout_path] = {}
-            context['layout'] = self.layout_placeholder_cache.get(layout_path, {})
-
-            master_path = self._get_layout_master_path(zip_ref, layout_path)
-            if master_path:
-                if master_path not in self.master_placeholder_cache:
-                    try:
-                        master_xml = ET.fromstring(zip_ref.read(master_path))
-                        sp_tree = master_xml.find('.//p:cSld/p:spTree', self.ns)
-                        self.master_placeholder_cache[master_path] = self._collect_placeholder_info(sp_tree)
-                    except Exception:
-                        self.master_placeholder_cache[master_path] = {}
-                context['master'] = self.master_placeholder_cache.get(master_path, {})
-
-        return context
-
-    def _apply_placeholder_inheritance(self, element: ET.Element, position: Dict,
-                                       placeholder_context: Dict[str, Dict]) -> Dict:
-        """슬라이드 요소에 레이아웃/마스터 플레이스홀더 좌표를 적용"""
-        if not placeholder_context:
-            return position
-
-        ph_elem = element.find('.//p:nvPr/p:ph', self.ns)
-        if ph_elem is None:
-            return position
-
-        key = self._placeholder_key(ph_elem)
-        base_info = (placeholder_context.get('layout') or {}).get(key)
-        if base_info is None:
-            base_info = (placeholder_context.get('master') or {}).get(key)
-
-        if base_info is None:
-            return position
-
-        merged = dict(position)
-        base_position = base_info.get('position', {})
-        for field in ('x', 'y', 'width', 'height', 'rotation'):
-            value = base_position.get(field)
-            if value is not None:
-                merged[field] = value
-
-        transform_elem = self._get_transform_source_for_element(element)
-        overrides = self._extract_transform_components(transform_elem)
-        for field, value in overrides.items():
-            if value is not None:
-                merged[field] = value
-
-        if merged.get('rotation') is None:
-            merged['rotation'] = 0.0
-
-        merged['pivot_x'] = merged['x'] + self._safe_dimension(merged.get('width')) / 2.0
-        merged['pivot_y'] = merged['y'] + self._safe_dimension(merged.get('height')) / 2.0
-
-        return merged
 
     def _ensure_position_defaults(self, position: Optional[Dict]) -> Dict:
         """위치 정보에 기본 피벗/회전 값을 보장"""
@@ -557,16 +351,43 @@ class EnhancedPPTXToHTMLV2:
             return None
 
     def resolve_relationship(self, zip_ref, rels_path, rel_id):
-        """관계 ID를 타겟 경로로 해결"""
+        """관계 ID를 (타겟, 유형)으로 해결. 패키지 안의 파트는 ZIP 경로, 외부 링크는 원래 주소."""
         rels_tree = self.get_relationships(zip_ref, rels_path)
         if rels_tree is None:
             return None, None
 
         for rel in rels_tree.findall('.//rel:Relationship', self.ns):
             if rel.get('Id') == rel_id:
-                return rel.get('Target'), rel.get('Type')
+                target = rel.get('Target', '')
+                if rel.get('TargetMode') != 'External':
+                    target = resolve_target(rels_path, target)
+                return target, rel.get('Type')
 
         return None, None
+
+    def _resolve_link(self, hlink: Optional[ET.Element], zip_ref, rels_path) -> Optional[Dict]:
+        """a:hlinkClick을 슬라이드 이동 또는 안전한 외부 주소로 해석"""
+        if hlink is None or not zip_ref or not rels_path:
+            return None
+
+        jump = slide_jump(hlink.get('action', ''), self.slide_number, self.slide_count)
+        if jump:
+            return {'slide': jump}
+        rel_id = hlink.get(f'{REL_NS}id')
+        target, _ = self.resolve_relationship(zip_ref, rels_path, rel_id) if rel_id else (None, None)
+        if not target:
+            return None
+        if target in self.slide_numbers:
+            return {'slide': self.slide_numbers[target]}
+        if target in zip_ref.NameToInfo or target.startswith('ppt/'):
+            # 숨겨서 제외한 슬라이드나 포함 파일로 가는 링크는 결과에 대상이 없다
+            return None
+        url = safe_external_url(target)
+        if url is None:
+            self.logger.warning(f"Link removed because it runs code or opens a local file: {target[:60]}",
+                                slide_num=self.slide_number)
+            return None
+        return {'url': url}
 
     # === 도형 추출 (기존 로직 + Phase 2 개선사항) ===
 
@@ -580,7 +401,7 @@ class EnhancedPPTXToHTMLV2:
         xfrm = None
         # sp_pr may already be an a:xfrm element (e.g., tables within graphicFrame)
         tag = sp_pr.tag if hasattr(sp_pr, 'tag') else None
-        if tag and tag.endswith('}xfrm'):
+        if tag and self._strip_namespace(tag) in ('xfrm', 'txXfrm'):
             xfrm = sp_pr
         else:
             xfrm = sp_pr.find('.//a:xfrm', self.ns)
@@ -608,6 +429,11 @@ class EnhancedPPTXToHTMLV2:
         position['pivot_y'] = position['y'] + position['height'] / 2.0
 
         return position
+
+    UNSUPPORTED_FILLS = {
+        'a:pattFill': 'Pattern fills are not supported',
+        'a:grpFill': 'Fills shared by a group are not supported'
+    }
 
     def extract_shape_fill(self, sp_pr, style_elem=None) -> Dict:
         """도형 채우기 추출 (명시적 채우기가 없으면 p:style/a:fillRef 상속)"""
@@ -642,30 +468,16 @@ class EnhancedPPTXToHTMLV2:
 
         grad = sp_pr.find('a:gradFill', self.ns)
         if grad is not None:
-            fill['type'] = 'gradient'
-            stops = []
-            for gs in grad.findall('.//a:gs', self.ns):
-                pos = float(gs.get('pos', 0)) / 100000
-                color = self.color_to_hex(gs)
-                stops.append((pos, color))
-            lin = grad.find('.//a:lin', self.ns)
-            if lin is not None and lin.get('ang'):
-                try:
-                    fill['gradient_angle'] = int(lin.get('ang', 0)) / 60000
-                except ValueError:
-                    fill['gradient_angle'] = 0
-
-            path = grad.find('.//a:path', self.ns)
-            if path is not None and path.get('path'):
-                fill['gradient_type'] = path.get('path')
-
-            fill['gradient'] = stops
-            return fill
+            return self._parse_gradient(grad, self.theme_colors)
 
         no_fill = sp_pr.find('a:noFill', self.ns)
         if no_fill is not None:
             fill['type'] = 'none'
             return fill
+
+        for tag, reason in self.UNSUPPORTED_FILLS.items():
+            if sp_pr.find(tag, self.ns) is not None:
+                self.logger.warning(f"{reason}, so a shape may have the wrong colour", slide_num=self.slide_number)
 
         fill_ref = style_elem.find('a:fillRef', self.ns) if style_elem is not None else None
         if fill_ref is not None and (fill_ref.get('idx') or '0') != '0':
@@ -675,6 +487,26 @@ class EnhancedPPTXToHTMLV2:
                 fill['color'] = resolved
 
         return fill
+
+    def _parse_gradient(self, grad: ET.Element, colors: Dict[str, str]) -> Dict:
+        """a:gradFill을 정렬된 색 정지점과 방향으로 변환"""
+        stops = []
+        for gs in grad.findall('a:gsLst/a:gs', self.ns):
+            color = self._resolve_color(gs, colors) or '#000000'
+            stops.append((float(gs.get('pos', 0)) / 100000, color))
+        lin = grad.find('a:lin', self.ns)
+        path = grad.find('a:path', self.ns)
+        try:
+            angle = int(lin.get('ang', 0)) / 60000 if lin is not None else 0
+        except ValueError:
+            angle = 0
+        return {
+            'type': 'gradient',
+            'color': stops[0][1] if stops else '#FFFFFF',
+            'gradient': sorted(stops, key=lambda stop: stop[0]),
+            'gradient_angle': angle,
+            'gradient_type': path.get('path', 'path') if path is not None else 'linear'
+        }
 
     def extract_shape_border(self, sp_pr, style_elem=None) -> Dict:
         """도형 테두리 추출 (명시적 a:ln 이 없으면 p:style/a:lnRef 상속)"""
@@ -693,8 +525,10 @@ class EnhancedPPTXToHTMLV2:
             if w:
                 border['width'] = self.emu_to_layout_px(int(w))
 
-            solid = ln.find('.//a:solidFill', self.ns)
+            solid = ln.find('a:solidFill', self.ns)
             if solid is not None:
+                # 굵기를 생략한 선은 9525 EMU(1px)다
+                border['width'] = border['width'] or self.emu_to_layout_px(9525)
                 border['color'] = self.color_to_hex(solid)
                 explicit_color = True
 
@@ -704,7 +538,7 @@ class EnhancedPPTXToHTMLV2:
 
         ln_ref = style_elem.find('a:lnRef', self.ns) if style_elem is not None else None
         if ln_ref is not None:
-            if not border['width']:
+            if not border['width'] or (ln is not None and not ln.get('w')):
                 border['width'] = self._theme_line_width(ln_ref.get('idx'))
             if not explicit_color:
                 resolved = self._resolve_color(ln_ref, self.theme_colors)
@@ -745,8 +579,6 @@ class EnhancedPPTXToHTMLV2:
             rotation = int(tx_xfrm.get('rot', 0)) / 60000
         except ValueError:
             return None
-        if not rotation:
-            return None
 
         text_ext = tx_xfrm.find('a:ext', self.ns)
         shape_ext = shape_xfrm.find('a:ext', self.ns)
@@ -763,9 +595,20 @@ class EnhancedPPTXToHTMLV2:
         if not shape_cx or not shape_cy:
             return None
 
+        offset_x = offset_y = 0.0
+        if not rotation:
+            if shape_xfrm.get('rot', '0') != '0':
+                return None
+            text_position = self.extract_shape_position(tx_xfrm)
+            shape_position = self.extract_shape_position(shape_xfrm)
+            offset_x = (text_position['pivot_x'] - shape_position['pivot_x']) / shape_position['width']
+            offset_y = (text_position['pivot_y'] - shape_position['pivot_y']) / shape_position['height']
+
         # 그룹 변환으로 크기가 바뀌어도 따라가도록 비율로 보관한다
         return {
             'rotation': rotation,
+            'offset_x': offset_x,
+            'offset_y': offset_y,
             'width_ratio': text_cx / shape_cx,
             'height_ratio': text_cy / shape_cy,
         }
@@ -843,7 +686,8 @@ class EnhancedPPTXToHTMLV2:
         elif style == 'dashed':
             dash = f' stroke-dasharray="{stroke_width * 4:.2f} {stroke_width * 3:.2f}"'
 
-        marker_id_base = f"arrow{element.get('z_index', 0)}"
+        # SVG id는 문서 전체에서 하나여야 하므로 슬라이드 번호를 붙인다
+        marker_id_base = f"arrow{self.slide_number}-{element.get('z_index', 0)}"
         defs = []
         markers = ''
         for key, attr in (('head', 'marker-start'), ('tail', 'marker-end')):
@@ -988,6 +832,8 @@ class EnhancedPPTXToHTMLV2:
                 bu_auto = p_pr.find('a:buAutoNum', self.ns)
                 bu_char = p_pr.find('a:buChar', self.ns)
 
+                if p_pr.find('a:buBlip', self.ns) is not None:
+                    list_type, bullet_char = 'bullet', '•'
                 if bu_auto is not None:
                     list_type = 'number'
                     numbering = {
@@ -1001,6 +847,7 @@ class EnhancedPPTXToHTMLV2:
                     bu_font = p_pr.find('a:buFont', self.ns)
                     if bu_font is not None:
                         bullet_font = bu_font.get('typeface')
+                    bullet_char, bullet_font = readable_bullet(bullet_char, bullet_font)
 
                 bu_sz_pct = p_pr.find('a:buSzPct', self.ns)
                 if bu_sz_pct is not None and bu_sz_pct.get('val'):
@@ -1077,10 +924,13 @@ class EnhancedPPTXToHTMLV2:
         if r_pr is None:
             return props
 
-        for tag in ('a:latin', 'a:ea'):
-            font_elem = r_pr.find(tag, self.ns)
-            if font_elem is not None and font_elem.get('typeface'):
-                props['font_family'] = self._resolve_typeface(font_elem.get('typeface'))
+        latin = r_pr.find('a:latin', self.ns)
+        if latin is not None and latin.get('typeface'):
+            props['font_family'] = self._resolve_typeface(latin.get('typeface'))
+        # 동아시아 글꼴은 라틴 글꼴을 대체하지 않고 한글/한자에만 쓰인다
+        east_asian = r_pr.find('a:ea', self.ns)
+        if east_asian is not None and not (east_asian.get('typeface') or '+').startswith('+'):
+            props['east_asian_font'] = east_asian.get('typeface')
 
         sz = r_pr.get('sz')
         if sz:
@@ -1092,7 +942,6 @@ class EnhancedPPTXToHTMLV2:
         solid = r_pr.find('a:solidFill', self.ns)
         if solid is not None:
             props['color'] = self.color_to_hex(solid)
-            props['explicit_color'] = True
 
         if r_pr.get('b') is not None:
             props['bold'] = r_pr.get('b') in ('1', 'true')
@@ -1100,11 +949,23 @@ class EnhancedPPTXToHTMLV2:
             props['italic'] = r_pr.get('i') in ('1', 'true')
         if r_pr.get('u') is not None:
             props['underline'] = r_pr.get('u') != 'none'
+        if r_pr.get('strike') is not None:
+            props['strike'] = r_pr.get('strike') != 'noStrike'
+        try:
+            if r_pr.get('baseline') is not None:
+                props['baseline'] = int(r_pr.get('baseline')) / 1000
+            if r_pr.get('spc') is not None:
+                props['letter_spacing'] = self._hpt_to_px(int(r_pr.get('spc')))
+        except ValueError:
+            pass
+        if r_pr.get('cap') is not None:
+            props['caps'] = r_pr.get('cap')
 
         return props
 
     def _parse_text_run(self, run_elem, zip_ref=None, slide_rels_path=None,
-                        paragraph_defaults: Optional[Dict] = None) -> Optional[Dict]:
+                        paragraph_defaults: Optional[Dict] = None,
+                        link_color: Optional[str] = None) -> Optional[Dict]:
         """텍스트 런 파싱"""
         t = run_elem.find('a:t', self.ns)
         if t is None or t.text is None:
@@ -1127,18 +988,18 @@ class EnhancedPPTXToHTMLV2:
             'underline': False
         }
         formatting.update(paragraph_defaults or {})
-        formatting.update(self._parse_run_properties(r_pr))
+        own = self._parse_run_properties(r_pr)
+        formatting.update(own)
+        formatting['explicit'] = formatting.get('explicit', set()) | set(own)
 
-        hyperlink = None
+        if r_pr is not None and r_pr.get('lang'):
+            self.languages[r_pr.get('lang')] += len(text)
 
-        if r_pr is not None and zip_ref and slide_rels_path:
-            hlink = r_pr.find('.//a:hlinkClick', self.ns)
-            if hlink is not None:
-                rel_id = hlink.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
-                if rel_id:
-                    target, _ = self.resolve_relationship(zip_ref, slide_rels_path, rel_id)
-                    if target:
-                        hyperlink = target
+        hyperlink = self._resolve_link(
+            r_pr.find('a:hlinkClick', self.ns) if r_pr is not None else None, zip_ref, slide_rels_path)
+        if hyperlink and 'color' not in own:
+            formatting['color'] = link_color or self.theme_colors['hlink']
+            formatting['explicit'].add('color')
 
         return {
             'text': text,
@@ -1154,19 +1015,23 @@ class EnhancedPPTXToHTMLV2:
             return 'transparent'
 
         stop_css = ', '.join([f"{color} {pos * 100:.2f}%" for pos, color in stops])
-
-        gradient_type = fill.get('gradient_type', 'linear')
-        if gradient_type in ('shape', 'rect', 'path'):
+        if fill.get('gradient_type', 'linear') != 'linear':
             return f"radial-gradient(circle, {stop_css})"
 
-        angle = fill.get('gradient_angle', 0)
-        return f"linear-gradient({angle:.2f}deg, {stop_css})"
+        # DrawingML의 0도는 왼쪽→오른쪽, CSS의 0deg는 아래→위
+        return f"linear-gradient({(fill.get('gradient_angle', 0) + 90) % 360:.2f}deg, {stop_css})"
 
     def _build_background_style(self, bg: Dict) -> str:
         """슬라이드 배경 CSS 문자열 생성"""
         if bg.get('type') == 'gradient' and bg.get('gradient'):
             return f"background: {self._build_gradient_css(bg)};"
-        return f"background-color: {bg.get('color', '#FFFFFF')};"
+        style = f"background-color: {bg.get('color') or '#FFFFFF'};"
+        if bg.get('type') == 'image':
+            size = 'auto' if bg.get('tile') else '100% 100%'
+            style += f" background-image: url('{file_url(bg['path'])}'); background-size: {size};"
+            if bg.get('tint'):
+                style += f" background-color: {bg['tint']}; background-blend-mode: multiply;"
+        return style
 
     def _to_roman(self, number: int, uppercase: bool = True) -> str:
         """정수를 로마 숫자로 변환"""
@@ -1369,16 +1234,26 @@ class EnhancedPPTXToHTMLV2:
 
                 fmt = run.get('formatting', {})
                 span_styles = [
-                    f"font-family: {self._font_stack(fmt.get('font_family'))}",
-                    f"font-size: {fmt.get('font_size', 18)}pt",
+                    f"font-family: {self._font_stack(fmt.get('font_family'), fmt.get('east_asian_font'))}",
+                    f"font-size: {round(fmt.get('font_size', 18), 2):g}pt",
                     f"color: {fmt.get('color', '#000000')}"
                 ]
                 if fmt.get('bold'):
                     span_styles.append("font-weight: bold")
                 if fmt.get('italic'):
                     span_styles.append("font-style: italic")
-                if fmt.get('underline'):
-                    span_styles.append("text-decoration: underline")
+                decorations = [css for key, css in (('underline', 'underline'), ('strike', 'line-through'))
+                               if fmt.get(key)]
+                if decorations:
+                    span_styles.append(f"text-decoration: {' '.join(decorations)}")
+                if fmt.get('baseline'):
+                    span_styles.append(f"vertical-align: {fmt['baseline']:g}%")
+                    span_styles[1] = f"font-size: {round(fmt.get('font_size', 18) * 0.65, 2):g}pt"
+                if fmt.get('letter_spacing'):
+                    span_styles.append(f"letter-spacing: {fmt['letter_spacing']:.2f}px")
+                if fmt.get('caps') in ('all', 'small'):
+                    span_styles.append(
+                        "text-transform: uppercase" if fmt['caps'] == 'all' else "font-variant-caps: small-caps")
 
                 sanitized = self._escape_html(run.get('text', ''))
                 sanitized = sanitized.replace('\n', '<br>')
@@ -1386,7 +1261,7 @@ class EnhancedPPTXToHTMLV2:
                 content_html = f'<span style="{"; ".join(span_styles)}">{sanitized}</span>'
                 if run.get('hyperlink'):
                     content_html = (
-                        f'<a href="{run["hyperlink"]}" target="_blank" '
+                        f'<a {anchor_attributes(run["hyperlink"])} '
                         f'style="text-decoration: underline; color: {fmt.get("color", "#1a0dab")}">'
                         f'{content_html}</a>'
                     )
@@ -1441,79 +1316,114 @@ class EnhancedPPTXToHTMLV2:
         return ''.join(html_parts)
 
     def _build_chart_element(self, element: Dict) -> str:
-        """Chart.js 요소 HTML 생성"""
-        pos = element.get('position', {})
+        """Chart.js 요소 HTML 생성. 캔버스 안의 표는 화면 낭독기와 스크립트 실패 때 쓰인다."""
+        config = element['chart_config']
+        title = chart_name(config)
+        table = chart_table(config)
+
+        def row(cells, tag):
+            values = ('' if cell is None else f'{cell:,.15g}' if isinstance(cell, float) else str(cell) for cell in cells)
+            return f"<tr>{''.join(f'<{tag}>{html.escape(value)}</{tag}>' for value in values)}</tr>"
+
+        caption = ''.join(f'<span>{html.escape(line)}</span>' for line in [title] + axis_titles(config))
+        config_attr = html.escape(json.dumps(config, ensure_ascii=False), quote=True)
+        return (
+            f'<div class="ppt-element chart-element{" ppt-animated" if element.get("animation") else ""}" data-shape-id="{html.escape(element.get("shape_id") or "", quote=True)}" '
+            f'style="{"; ".join(self._box_styles(element))}">'
+            f'<canvas id="{element["chart_id"]}" role="img" aria-label="{html.escape(title, quote=True)}" '
+            f'data-chart-config="{config_attr}">'
+            f'<table class="chart-data"><caption>{caption}</caption>'
+            f'<thead>{row(table["header"], "th")}</thead>'
+            f'<tbody>{"".join(row(cells, "td") for cells in table["rows"])}</tbody></table>'
+            f'</canvas></div>'
+        )
+
+    @staticmethod
+    def _box_styles(element: Dict) -> List[str]:
+        """모든 요소가 공유하는 위치, 크기, 겹침 순서와 나타내기 효과"""
+        pos = element['position']
         styles = [
-            "position: absolute",
             f"left: {pos.get('x', 0.0):.2f}px",
             f"top: {pos.get('y', 0.0):.2f}px",
             f"width: {pos.get('width', 0.0):.2f}px",
             f"height: {pos.get('height', 0.0):.2f}px",
             f"z-index: {element.get('z_index', 1)}"
         ]
-        config_json = json.dumps(element.get('chart_config', {}), ensure_ascii=False)
-        config_attr = html.escape(config_json, quote=True)
-        return (
-            f'<div class="ppt-element chart-element" style="{"; ".join(styles)}">'
-            f'<canvas id="{element.get("chart_id", "")}" data-chart-config="{config_attr}"></canvas>'
-            f'</div>'
-        )
+        if element.get('animation'):
+            styles.extend(animation_css(element['animation']))
+        return styles
+
+    def _inherited_paragraph(self, p_pr: Optional[ET.Element], list_styles: List[ET.Element]) -> Dict:
+        """상속 층을 우선순위대로 모두 겹친 문단 속성"""
+        try:
+            level = int(p_pr.get('lvl', 0)) if p_pr is not None else 0
+        except ValueError:
+            level = 0
+        layers = level_layers(list_styles, level) + [p_pr]
+        paragraph = self._parse_paragraph_properties(merge_layers('pPr', layers), level_hint=level)
+
+        # 표 스타일은 프레젠테이션 기본값보다 강하고 나머지 층보다 약하다. 나머지 층이 정한 속성을 적어 둔다
+        deck_defaults = level_layers([self.placeholders.default_text_style], level)
+        stronger = merge_layers('pPr', layers[len(deck_defaults):])
+        paragraph['default_run']['explicit'] = set(self._parse_run_properties(stronger.find('a:defRPr', self.ns)))
+        return paragraph
 
     def extract_text_with_formatting(self, shape, zip_ref=None, slide_rels_path=None) -> Tuple[List[Dict], str, Dict[str, float], Dict[str, object]]:
         """텍스트 및 서식 추출 (하이퍼링크 포함)"""
         paragraphs = []
 
-        body_pr = shape.find('.//a:bodyPr', self.ns)
+        body_pr = merge_layers('bodyPr', self.placeholders.body_properties(shape))
+        list_styles = self.placeholders.list_styles(shape)
+        font_scale, spacing_scale = autofit_scale(body_pr)
         anchor = 't'
         padding = {side: self.emu_to_layout_px(emu) for side, emu in self.DEFAULT_TEXT_INSETS.items()}
         wrap_text = True
-        if body_pr is not None:
-            if body_pr.get('anchor'):
-                anchor = body_pr.get('anchor')
-            for attr, key in [('lIns', 'left'), ('rIns', 'right'), ('tIns', 'top'), ('bIns', 'bottom')]:
-                val = body_pr.get(attr)
-                if val is not None:
-                    try:
-                        padding[key] = self.emu_to_layout_px(int(val))
-                    except ValueError:
-                        padding[key] = 0.0
-            wrap_attr = body_pr.get('wrap')
-            if wrap_attr and wrap_attr.lower() == 'none':
-                wrap_text = False
+        if body_pr.get('anchor'):
+            anchor = body_pr.get('anchor')
+        for attr, key in [('lIns', 'left'), ('rIns', 'right'), ('tIns', 'top'), ('bIns', 'bottom')]:
+            val = body_pr.get(attr)
+            if val is not None:
+                try:
+                    padding[key] = self.emu_to_layout_px(int(val))
+                except ValueError:
+                    padding[key] = 0.0
+        wrap_attr = body_pr.get('wrap')
+        if wrap_attr and wrap_attr.lower() == 'none':
+            wrap_text = False
 
-        style_color = self._shape_style_font_color(shape)
         default_typeface = self._shape_default_typeface(shape)
+        # 링크는 테마의 링크 색을 쓴다. 채운 도형 위에서도 읽히도록 도형 스타일이 있으면 그 색을 쓴다
+        font_ref = shape.find('{*}style/a:fontRef', self.ns)
+        link_color = self._resolve_color(font_ref, self.theme_colors) if font_ref is not None else None
 
         for p in shape.findall('.//a:p', self.ns):
             p_pr = p.find('a:pPr', self.ns)
-            paragraph_info = self._parse_paragraph_properties(p_pr, level_hint=0)
+            paragraph_info = self._inherited_paragraph(p_pr, list_styles)
             runs = []
-            run_defaults = paragraph_info.get('default_run') or {}
+            run_defaults = paragraph_info['default_run']
 
             for child in p:
                 tag = self._strip_namespace(child.tag)
                 if tag == 'r':
-                    run_data = self._parse_text_run(child, zip_ref, slide_rels_path, run_defaults)
+                    run_data = self._parse_text_run(child, zip_ref, slide_rels_path, run_defaults, link_color)
                     if run_data:
                         runs.append(run_data)
                 elif tag == 'br':
                     runs.append({'text': '<br/>', 'is_break': True})
                 elif tag == 'fld':
-                    for fld_run in child.findall('.//a:r', self.ns):
-                        run_data = self._parse_text_run(fld_run, zip_ref, slide_rels_path, run_defaults)
-                        if run_data:
-                            runs.append(run_data)
-
-            if style_color:
-                for run_data in runs:
-                    fmt = run_data.get('formatting')
-                    if fmt and not fmt.get('explicit_color'):
-                        fmt['color'] = style_color
+                    # 슬라이드 번호와 날짜는 a:fld 바로 아래에 저장된 글자를 쓴다
+                    run_data = self._parse_text_run(child, zip_ref, slide_rels_path, run_defaults, link_color)
+                    if run_data:
+                        if child.get('type') == 'slidenum' and self.slide_number:
+                            run_data['text'] = str(self.slide_number)
+                        runs.append(run_data)
 
             for run_data in runs:
                 fmt = run_data.get('formatting')
                 if fmt and not fmt.get('font_family'):
                     fmt['font_family'] = default_typeface
+                if fmt:
+                    fmt['font_size'] = fmt['font_size'] * font_scale
 
             if runs:
                 paragraph_info['runs'] = runs
@@ -1521,7 +1431,11 @@ class EnhancedPPTXToHTMLV2:
             else:
                 paragraph_info['runs'] = []
                 paragraph_info['is_empty'] = True
-                paragraph_info['empty_font_size'] = self._end_para_font_size(p)
+                inherited_size = run_defaults.get('font_size', 18.0)
+                paragraph_info['empty_font_size'] = self._end_para_font_size(p, inherited_size) * font_scale
+            if spacing_scale != 1.0:
+                line_spacing = paragraph_info.get('line_spacing') or {'value': 1.2, 'unit': 'multiple'}
+                paragraph_info['line_spacing'] = {**line_spacing, 'value': line_spacing['value'] * spacing_scale}
             paragraphs.append(paragraph_info)
 
         # 앞뒤의 빈 문단은 눈에 보이는 여백을 만들지 않으므로 제거
@@ -1534,49 +1448,30 @@ class EnhancedPPTXToHTMLV2:
 
     # === 미디어 추출 (이미지, 비디오, 오디오) - DPI 향상 ===
 
-    def extract_media(self, zip_ref, slide_rels_path, rel_id, slide_num, media_type='image'):
-        """미디어 파일 추출 (DPI 향상)"""
-        try:
-            target, rel_type = self.resolve_relationship(zip_ref, slide_rels_path, rel_id)
-            if not target:
-                return None
-
-            is_video = 'video' in rel_type.lower() if rel_type else False
-            is_audio = 'audio' in rel_type.lower() if rel_type else False
-
-            media_path = f"ppt/{target.replace('..', '').lstrip('/')}"
-
-            try:
-                media_data = zip_ref.read(media_path)
-                ext = Path(media_path).suffix
-
-                assets_dir = self.output_dir / "assets"
-                assets_dir.mkdir(exist_ok=True)
-
-                if is_video:
-                    prefix = 'video'
-                    self.logger.increment_video()
-                elif is_audio:
-                    prefix = 'audio'
-                    self.logger.increment_audio()
-                else:
-                    prefix = 'img'
-                    self.logger.increment_image()
-
-                media_filename = f"slide{slide_num}_{prefix}_{rel_id}{ext}"
-                media_file_path = assets_dir / media_filename
-                media_file_path.write_bytes(media_data)
-
-                return {
-                    'path': f"assets/{media_filename}",
-                    'type': 'video' if is_video else ('audio' if is_audio else 'image')
-                }
-            except KeyError as e:
-                self.logger.warning(f"Media file not found: {media_path}", slide_num=slide_num)
-                return None
-        except Exception as e:
-            self.logger.error(f"Failed to extract media", exception=e, slide_num=slide_num)
+    def extract_media(self, zip_ref, rels_path, rel_id, slide_num) -> Optional[str]:
+        """미디어를 원본 그대로 assets/에 복사하고 상대 경로를 돌려준다 (같은 파일은 한 번만)"""
+        media_path, _ = self.resolve_relationship(zip_ref, rels_path, rel_id)
+        if not media_path:
             return None
+        if media_path not in zip_ref.NameToInfo:
+            self.logger.warning(f"Media file not found in the deck: {media_path}", slide_num=slide_num)
+            return None
+
+        if media_path not in self.media_cache:
+            assets_dir = self.output_dir / "assets"
+            assets_dir.mkdir(exist_ok=True)
+            source = Path(media_path)
+            name = re.sub(r'[^A-Za-z0-9._-]+', '_', source.name)
+            taken = set(self.media_cache.values())
+            if f"assets/{name}" in taken:
+                name = f"{source.parent.name}_{len(taken)}_{name}"
+            (assets_dir / name).write_bytes(zip_ref.read(media_path))
+            self.media_cache[media_path] = f"assets/{name}"
+            if source.suffix.lower() in UNSUPPORTED_IMAGES:
+                self.logger.warning(
+                    f"{source.name} is a {source.suffix[1:].upper()} picture, which browsers cannot show. "
+                    "Replace it with PNG or SVG in PowerPoint.", slide_num=slide_num)
+        return self.media_cache[media_path]
 
     # === 테이블 추출 (기존 코드 유지) ===
 
@@ -1601,12 +1496,19 @@ class EnhancedPPTXToHTMLV2:
         tbl_pr = tbl.find('a:tblPr', self.ns)
         flags = {}
         style_elem = None
+        guid = None
         if tbl_pr is not None:
             for flag in ('firstRow', 'lastRow', 'firstCol', 'lastCol', 'bandRow', 'bandCol'):
                 flags[flag] = tbl_pr.get(flag) in ('1', 'true')
             style_id = tbl_pr.find('a:tableStyleId', self.ns)
             if style_id is not None and style_id.text:
-                style_elem = self.table_styles.get(style_id.text.strip())
+                guid = style_id.text.strip()
+                style_elem = self.table_styles.get(guid)
+                if style_elem is None:
+                    style_elem = builtin_table_style(guid.upper())
+                if style_elem is None and guid.upper() not in (NO_TABLE_STYLE, GRID_TABLE_STYLE):
+                    self.logger.warning("Table style is not stored in the deck, so its colours are missing",
+                                        slide_num=self.slide_number)
 
         rows = tbl.findall('.//a:tr', self.ns)
         row_count = len(rows)
@@ -1619,6 +1521,9 @@ class EnhancedPPTXToHTMLV2:
             }
 
             for col_idx, tc in enumerate(tr.findall('.//a:tc', self.ns)):
+                if tc.get('hMerge') in ('1', 'true') or tc.get('vMerge') in ('1', 'true'):
+                    # 병합된 칸은 첫 칸의 colspan/rowspan이 이미 차지한다
+                    continue
                 cell_text, cell_anchor, _, cell_props = self.extract_text_with_formatting(tc, zip_ref, slide_rels_path)
                 tc_pr = tc.find('a:tcPr', self.ns)
 
@@ -1635,7 +1540,7 @@ class EnhancedPPTXToHTMLV2:
                         fill = styled['fill']
                     self._apply_table_text_style(cell_text, styled)
                 else:
-                    borders = self.extract_cell_borders(tc, default_border=True)
+                    borders = self.extract_cell_borders(tc, default_border=guid is None or guid.upper() == GRID_TABLE_STYLE)
                     fill = self.extract_cell_fill(tc)
 
                 cell_data = {
@@ -1658,16 +1563,15 @@ class EnhancedPPTXToHTMLV2:
 
     @staticmethod
     def _apply_table_text_style(paragraphs: List[Dict], styled: Dict) -> None:
-        """런에 지정이 없을 때만 테이블 스타일의 굵기/색을 적용"""
+        """글자에 지정이 없을 때만 테이블 스타일의 글꼴, 색, 굵기를 적용"""
         for para in paragraphs:
             for run in para.get('runs', []):
                 fmt = run.get('formatting')
                 if not fmt:
                     continue
-                if styled.get('bold') and not fmt.get('bold'):
-                    fmt['bold'] = True
-                if styled.get('color') and not fmt.get('explicit_color'):
-                    fmt['color'] = styled['color']
+                for key in ('font_family', 'color', 'bold'):
+                    if styled[key] is not None and key not in fmt['explicit']:
+                        fmt[key] = styled[key]
 
     def _load_table_styles(self, zip_ref):
         """ppt/tableStyles.xml의 스타일 정의 로드"""
@@ -1721,9 +1625,13 @@ class EnhancedPPTXToHTMLV2:
         if ln is None:
             return None
 
-        # 스타일의 a:left/a:top 등은 a:ln 을 감싸는 래퍼다
+        # 스타일의 a:left/a:top 등은 a:ln 이나 테마 선(a:lnRef)을 감싸는 래퍼다
         if self._strip_namespace(ln.tag) not in ('ln', 'lnL', 'lnR', 'lnT', 'lnB'):
+            line_ref = ln.find('a:lnRef', self.ns)
             ln = ln.find('a:ln', self.ns)
+            if ln is None and line_ref is not None:
+                return {'width': self._theme_line_width(line_ref.get('idx')),
+                        'color': self.color_to_hex(line_ref), 'style': 'solid'}
             if ln is None:
                 return None
 
@@ -1749,7 +1657,7 @@ class EnhancedPPTXToHTMLV2:
     def _resolve_table_cell_style(self, style_elem, flags: Dict[str, bool], row_idx: int,
                                   col_idx: int, row_count: int, col_count: int) -> Dict:
         """테이블 스타일 파트를 겹쳐 셀의 채우기/테두리/글꼴 결정"""
-        resolved: Dict = {'fill': None, 'borders': {}, 'bold': None, 'color': None}
+        resolved: Dict = {'fill': None, 'borders': {}, 'bold': None, 'color': None, 'font_family': None}
 
         for part_name in self._table_style_parts(flags, row_idx, col_idx, row_count, col_count):
             part = style_elem.find(f'a:{part_name}', self.ns)
@@ -1765,14 +1673,20 @@ class EnhancedPPTXToHTMLV2:
                 text_color = self._resolve_color(tx_style, self.theme_colors)
                 if text_color:
                     resolved['color'] = text_color
+                font_ref = tx_style.find('a:fontRef', self.ns)
+                latin = tx_style.find('a:font/a:latin', self.ns)
+                if latin is not None and latin.get('typeface'):
+                    resolved['font_family'] = self._resolve_typeface(latin.get('typeface'))
+                elif font_ref is not None and font_ref.get('idx') in ('major', 'minor'):
+                    resolved['font_family'] = self.theme_fonts.get(font_ref.get('idx'))
 
-            fill_elem = part.find('a:tcStyle/a:fill', self.ns)
-            if fill_elem is not None:
-                solid = fill_elem.find('a:solidFill', self.ns)
-                if solid is not None:
-                    resolved['fill'] = {'type': 'solid', 'color': self.color_to_hex(solid)}
-                elif fill_elem.find('a:noFill', self.ns) is not None:
-                    resolved['fill'] = {'type': 'none', 'color': '#FFFFFF'}
+            # 채우기는 a:fill로 직접 적거나 a:fillRef로 테마를 가리킨다
+            cell_style = part.find('a:tcStyle', self.ns)
+            fill_elem = cell_style.find('a:fill', self.ns) if cell_style is not None else None
+            if fill_elem is not None and len(fill_elem):
+                resolved['fill'] = self.extract_shape_fill(fill_elem)
+            elif cell_style is not None and cell_style.find('a:fillRef', self.ns) is not None:
+                resolved['fill'] = self.extract_shape_fill(cell_style, cell_style)
 
             tc_bdr = part.find('a:tcStyle/a:tcBdr', self.ns)
             if tc_bdr is None:
@@ -1821,14 +1735,11 @@ class EnhancedPPTXToHTMLV2:
         if tc_pr is None:
             return {'type': 'none', 'color': '#FFFFFF'}
 
-        solid = tc_pr.find('.//a:solidFill', self.ns)
-        if solid is not None:
-            return {
-                'type': 'solid',
-                'color': self.color_to_hex(solid)
-            }
-
-        return {'type': 'none', 'color': '#FFFFFF'}
+        fill = self.extract_shape_fill(tc_pr)
+        if fill['type'] == 'image':
+            self.logger.warning("Picture fills in table cells are not supported", slide_num=self.slide_number)
+            return {'type': 'none', 'color': '#FFFFFF'}
+        return fill
 
     def extract_cell_borders(self, tc, default_border: bool = False) -> Dict:
         """테이블 셀에 명시된 테두리 추출"""
@@ -1855,387 +1766,311 @@ class EnhancedPPTXToHTMLV2:
 
     # === 슬라이드 배경 처리 ===
 
-    def _parse_background(self, bg_elem: Optional[ET.Element]) -> Optional[Dict]:
-        """배경 요소를 파싱하여 색상 정보 반환"""
-        if bg_elem is None:
-            return None
-
-        bg_pr = bg_elem.find('.//p:bgPr', self.ns)
-        if bg_pr is not None:
-            solid = bg_pr.find('.//a:solidFill', self.ns)
-            if solid is not None:
-                return {
-                    'type': 'solid',
-                    'color': self.color_to_hex(solid),
-                    'gradient': None,
-                    'gradient_angle': 0,
-                    'gradient_type': 'linear'
-                }
-
-            grad = bg_pr.find('.//a:gradFill', self.ns)
-            if grad is not None:
-                stops = []
-                for gs in grad.findall('.//a:gs', self.ns):
-                    pos = float(gs.get('pos', 0)) / 100000
-                    color = self.color_to_hex(gs)
-                    stops.append((pos, color))
-
-                angle = 0
-                grad_type = 'linear'
-                lin = grad.find('.//a:lin', self.ns)
-                if lin is not None and lin.get('ang'):
-                    try:
-                        angle = int(lin.get('ang', 0)) / 60000
-                    except ValueError:
-                        angle = 0
-
-                path = grad.find('.//a:path', self.ns)
-                if path is not None and path.get('path'):
-                    grad_type = path.get('path')
-
-                return {
-                    'type': 'gradient',
-                    'color': self.theme_colors.get('bg1', '#FFFFFF'),
-                    'gradient': stops,
-                    'gradient_angle': angle,
-                    'gradient_type': grad_type
-                }
-
-        bg_ref = bg_elem.find('.//p:bgRef', self.ns)
-        if bg_ref is not None:
-            color = self.color_to_hex(bg_ref)
-            return {
-                'type': 'solid',
-                'color': color,
-                'gradient': None,
-                'gradient_angle': 0,
-                'gradient_type': 'linear'
-            }
-
-        return None
-
-    def _get_related_slide_layout(self, zip_ref, slide_rels_path: str) -> Optional[str]:
-        """슬라이드와 연결된 레이아웃 경로 반환"""
-        rels_tree = self.get_relationships(zip_ref, slide_rels_path)
-        if rels_tree is None:
-            return None
-
-        for rel in rels_tree.findall('.//rel:Relationship', self.ns):
-            rel_type = rel.get('Type', '')
-            if rel_type.endswith('/slideLayout'):
-                target = rel.get('Target')
-                if target:
-                    return f"ppt/{target.replace('..', '').lstrip('/')}"
-        return None
-
-    def _get_master_background(self, zip_ref, master_path: str) -> Optional[Dict]:
-        """슬라이드 마스터 배경 조회"""
-        if master_path in self.master_background_cache:
-            return self.master_background_cache[master_path]
-
-        try:
-            master_xml = ET.fromstring(zip_ref.read(master_path))
-        except KeyError:
-            self.master_background_cache[master_path] = None
-            return None
-
-        bg = self._parse_background(master_xml.find('.//p:bg', self.ns))
+    def _parse_background(self, zip_ref, part_path: str, theme_path: Optional[str]) -> Optional[Dict]:
+        """파트(슬라이드/레이아웃/마스터)가 직접 정한 배경. 없으면 None."""
+        part = self._part(zip_ref, part_path)
+        bg = part.find('p:cSld/p:bg', self.ns) if part is not None else None
         if bg is None:
-            bg = {
-                'type': 'solid',
-                'color': self.theme_colors.get('bg1', '#FFFFFF'),
-                'gradient': None,
-                'gradient_angle': 0,
-                'gradient_type': 'linear'
-            }
-        self.master_background_cache[master_path] = bg
-        return bg
-
-    def _get_layout_background(self, zip_ref, layout_path: str) -> Optional[Dict]:
-        """슬라이드 레이아웃 배경 조회"""
-        if layout_path in self.layout_background_cache:
-            return self.layout_background_cache[layout_path]
-
-        try:
-            layout_xml = ET.fromstring(zip_ref.read(layout_path))
-        except KeyError:
-            self.layout_background_cache[layout_path] = None
             return None
 
-        bg = self._parse_background(layout_xml.find('.//p:bg', self.ns))
-        if bg:
-            self.layout_background_cache[layout_path] = bg
-            return bg
+        bg_pr = bg.find('p:bgPr', self.ns)
+        if bg_pr is not None:
+            fill = next((c for c in bg_pr if self._strip_namespace(c.tag).endswith('Fill')), None)
+            return self._background_from_fill(zip_ref, fill, rels_path_for(part_path), self.theme_colors)
 
-        layout_rels_path = layout_path.replace('slideLayouts/', 'slideLayouts/_rels/').replace('.xml', '.xml.rels')
-        rels_tree = self.get_relationships(zip_ref, layout_rels_path)
-        master_path = None
-        if rels_tree is not None:
-            for rel in rels_tree.findall('.//rel:Relationship', self.ns):
-                rel_type = rel.get('Type', '')
-                if rel_type.endswith('/slideMaster'):
-                    target = rel.get('Target')
-                    if target:
-                        master_path = f"ppt/{target.replace('..', '').lstrip('/')}"
-                    break
+        bg_ref = bg.find('p:bgRef', self.ns)
+        if bg_ref is None:
+            return None
+        color = self.color_to_hex(bg_ref)
+        # idx 1001부터는 테마의 배경 채우기 목록이고, phClr 자리에 bgRef의 색이 들어간다
+        index = int(bg_ref.get('idx', 0)) - 1001
+        fill = self.theme.background_fills[index] if 0 <= index < len(self.theme.background_fills) else None
+        styled = None
+        if fill is not None and theme_path:
+            styled = self._background_from_fill(
+                zip_ref, fill, rels_path_for(theme_path), {**self.theme_colors, 'phClr': color})
+        return styled or {'type': 'solid', 'color': color}
 
-        bg = self._get_master_background(zip_ref, master_path) if master_path else None
-        self.layout_background_cache[layout_path] = bg
-        return bg
+    def _background_from_fill(self, zip_ref, fill: Optional[ET.Element], rels_path: str,
+                              colors: Dict[str, str]) -> Optional[Dict]:
+        """단색, 그라디언트, 그림 채우기를 배경 정보로 변환"""
+        kind = self._strip_namespace(fill.tag) if fill is not None else ''
+        if kind == 'solidFill':
+            return {'type': 'solid', 'color': self._resolve_color(fill, colors)}
+        if kind == 'gradFill':
+            return self._parse_gradient(fill, colors)
+        if kind == 'blipFill':
+            rel_id = self._blip_embed_id(fill.find('a:blip', self.ns))
+            path = self.extract_media(zip_ref, rels_path, rel_id, self.slide_number) if rel_id else None
+            if path:
+                image = {'type': 'image', 'path': path, 'color': self.theme_colors['bg1'],
+                         'tile': fill.find('a:tile', self.ns) is not None}
+                duotone = fill.find('a:blip/a:duotone', self.ns)
+                if duotone is not None and len(duotone) == 2:
+                    # 두 색조 그림: 밝은 쪽 색을 흑백 그림에 곱해 근사한다
+                    light = ET.Element('light')
+                    light.append(duotone[1])
+                    image['tint'] = self._resolve_color(light, colors)
+                return image
+        return None
 
-    def _resolve_background(self, zip_ref, slide_xml: ET.Element, slide_rels_path: str) -> Dict:
-        """슬라이드 배경을 레이아웃/마스터까지 고려하여 결정"""
-        slide_bg = self._parse_background(slide_xml.find('.//p:bg', self.ns))
-        if slide_bg:
-            return slide_bg
-
-        layout_path = self._get_related_slide_layout(zip_ref, slide_rels_path)
-        if layout_path:
-            layout_bg = self._get_layout_background(zip_ref, layout_path)
-            if layout_bg:
-                return layout_bg
-
-        master_bg = {
-            'type': 'solid',
-            'color': self.theme_colors.get('bg1', '#FFFFFF'),
-            'gradient': None,
-            'gradient_angle': 0,
-            'gradient_type': 'linear'
-        }
-        return master_bg
+    def _resolve_background(self, zip_ref, *part_paths: Optional[str], theme_path: Optional[str]) -> Dict:
+        """슬라이드 → 레이아웃 → 마스터 순으로 처음 정의된 배경"""
+        for part_path in part_paths:
+            background = self._parse_background(zip_ref, part_path, theme_path) if part_path else None
+            if background:
+                return background
+        return {'type': 'solid', 'color': self.theme_colors['bg1']}
 
     # === 도형 처리 (Phase 2 통합) ===
 
-    def _extract_template_elements(self, zip_ref, template_path: str, rels_path: str, idx: int,
-                                   chart_extractor, shape_converter, smartart_parser,
-                                   animation_handler) -> List[Dict]:
-        """레이아웃/마스터 템플릿 요소 추출"""
-        elements: List[Dict] = []
-        try:
-            template_xml = ET.fromstring(zip_ref.read(template_path))
-        except KeyError:
-            return elements
+    def _process_children(self, container, zip_ref, rels_path, elements: List[Dict],
+                          transform_chain: List[Dict], is_template: bool = False) -> None:
+        """spTree나 그룹의 자식을 문서 순서(=겹침 순서)대로 처리한다"""
+        for child in container:
+            tag = self._strip_namespace(child.tag)
+            if tag == 'AlternateContent':
+                # 새 기능(수식, 3D, 최신 차트)은 대체 그림을 함께 저장한다
+                branch = next((b for b in reversed(list(child)) if len(b)), None)
+                if branch is not None:
+                    self._process_children(branch, zip_ref, rels_path, elements, transform_chain, is_template)
+                continue
+            # 레이아웃/마스터의 플레이스홀더는 안내 문구이므로 그리지 않는다
+            if is_template and placeholder_of(child) is not None:
+                continue
 
-        sp_tree = template_xml.find('.//p:cSld/p:spTree', self.ns)
-        if sp_tree is None:
-            return elements
+            try:
+                if tag in ('sp', 'cxnSp'):
+                    elements.append(self.process_shape(child, zip_ref, rels_path, transform_chain))
+                elif tag == 'pic':
+                    elements.append(self._process_picture(child, zip_ref, rels_path, transform_chain))
+                elif tag == 'graphicFrame':
+                    self._process_graphic_frame(child, zip_ref, rels_path, transform_chain, elements)
+                elif tag == 'grpSp':
+                    first = len(elements)
+                    chain = transform_chain + [self._extract_group_transform(child)]
+                    self._process_children(child, zip_ref, rels_path, elements, chain, is_template)
+                    group_id = self._non_visual(child).get('id')
+                    for element in elements[first:]:
+                        element.setdefault('group_ids', []).append(group_id)
+            except Exception as exc:
+                self.logger.error(f"Skipped one {tag} element", exception=exc, slide_num=self.slide_number)
 
-        self._process_sp_tree(
-            sp_tree,
-            zip_ref,
-            rels_path,
-            idx,
-            {'layout': {}, 'master': {}},
-            chart_extractor,
-            shape_converter,
-            smartart_parser,
-            animation_handler,
-            elements,
-            transform_chain=[],
-            skip_placeholders=True
-        )
-        return elements
+    @staticmethod
+    def _non_visual(shape) -> ET.Element:
+        """도형의 cNvPr (ID, 이름, 대체 텍스트, 링크)"""
+        for holder in shape:
+            for child in holder:
+                if child.tag.endswith('}cNvPr'):
+                    return child
+        return ET.Element('cNvPr')
 
-    def process_shape(self, shape, zip_ref, slide_rels_path, slide_num,
-                      shape_converter, animation_handler,
-                      placeholder_context: Dict[str, Dict],
-                      transform_chain: Optional[List[Dict]] = None) -> Dict:
+    def _place(self, position: Dict, transform_chain: List[Dict]) -> Dict:
+        """그룹 변환을 적용하고 회전 중심을 기준으로 좌표를 맞춘다"""
+        if transform_chain:
+            return self._apply_transform_chain(position, transform_chain)
+        return self._align_position_to_pivot(position)
+
+    def process_shape(self, shape, zip_ref, rels_path, transform_chain: List[Dict]) -> Dict:
         """도형 처리 (커스텀 지오메트리, 그림자, 반사 효과 포함)"""
-        transform_chain = transform_chain or []
-        sp_pr = shape.find('.//p:spPr', self.ns)
+        sp_pr = self.placeholders.shape_properties(shape)
         if sp_pr is None:
-            sp_pr = shape.find('.//dsp:spPr', self.ns)
-
-        shape_id = None
-        c_nv_pr = None
-        nv_sp_pr = shape.find('.//p:nvSpPr', self.ns)
-        if nv_sp_pr is None:
-            nv_sp_pr = shape.find('.//dsp:nvSpPr', self.ns)
-        if nv_sp_pr is not None:
-            c_nv_pr = nv_sp_pr.find('.//p:cNvPr', self.ns)
-            if c_nv_pr is None:
-                c_nv_pr = nv_sp_pr.find('.//dsp:cNvPr', self.ns)
-            if c_nv_pr is not None:
-                shape_id = c_nv_pr.get('id')
-
-        paragraphs, text_anchor, text_padding, text_props = self.extract_text_with_formatting(shape, zip_ref, slide_rels_path)
-
-        style_elem = shape.find('.//p:style', self.ns)
+            sp_pr = shape.find('dsp:spPr', self.ns)
+        style_elem = self.placeholders.shape_style(shape)
         if style_elem is None:
-            style_elem = shape.find('.//dsp:style', self.ns)
+            style_elem = shape.find('dsp:style', self.ns)
 
+        non_visual = self._non_visual(shape)
+        paragraphs, text_anchor, text_padding, text_props = self.extract_text_with_formatting(shape, zip_ref, rels_path)
         shape_data = {
             'type': 'shape',
-            'position': self.extract_shape_position(sp_pr),
+            'position': self._place(self.extract_shape_position(sp_pr), transform_chain),
             'fill': self.extract_shape_fill(sp_pr, style_elem),
             'border': self.extract_shape_border(sp_pr, style_elem),
             'paragraphs': paragraphs,
             'text_anchor': text_anchor,
             'text_padding': text_padding,
-            'image': None,
-            'video': None,
-            'audio': None,
-            'hyperlink': None,
-            'custom_geometry': None,
-            'shadow': None,
-            'reflection': None,
-            'shape_id': shape_id,
+            'text_props': text_props,
+            'text_transform': self._diagram_text_transform(shape, sp_pr),
+            'custom_geometry': self.shape_converter.extract_custom_geometry(sp_pr),
+            'shadow': self.effects.apply_shadow_effects(sp_pr),
+            'reflection': self.effects.apply_reflection_effects(sp_pr),
+            'hyperlink': self._resolve_link(non_visual.find('a:hlinkClick', self.ns), zip_ref, rels_path),
+            'shape_id': non_visual.get('id'),
+            'alt': non_visual.get('descr', ''),
             'z_index': self._next_z_index(),
-            'text_props': text_props
         }
-
-        shape_data['position'] = self._apply_placeholder_inheritance(shape, shape_data['position'], placeholder_context)
-        if shape_data['position'].get('rotation') is None:
-            shape_data['position']['rotation'] = 0.0
-        shape_data['position'] = self._align_position_to_pivot(shape_data['position'])
-
-        if self._strip_namespace(shape.tag) == 'cxnSp':
+        preset = sp_pr.find('a:prstGeom', self.ns) if sp_pr is not None else None
+        is_line = preset is not None and preset.get('prst') == 'line'
+        if self._strip_namespace(shape.tag) == 'cxnSp' or is_line:
             shape_data['connector'] = self._extract_connector(sp_pr)
 
-        shape_data['text_transform'] = self._diagram_text_transform(shape, sp_pr)
-
-        # Phase 2: 커스텀 지오메트리 추출
-        if sp_pr is not None:
-            custom_geom = shape_converter.extract_custom_geometry(sp_pr)
-            if custom_geom:
-                shape_data['custom_geometry'] = custom_geom
-
-            # Phase 2: 그림자 효과
-            shadow_css = animation_handler.apply_shadow_effects(sp_pr)
-            if shadow_css:
-                shape_data['shadow'] = shadow_css
-
-            # Phase 2: 반사 효과
-            reflection_css = animation_handler.apply_reflection_effects(sp_pr)
-            if reflection_css:
-                shape_data['reflection'] = reflection_css
-
-        # 도형 레벨 하이퍼링크
-        if nv_sp_pr is not None and c_nv_pr is not None:
-            hlink = c_nv_pr.find('.//a:hlinkClick', self.ns)
-            if hlink is not None:
-                rel_id = hlink.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
-                if rel_id:
-                    target, _ = self.resolve_relationship(zip_ref, slide_rels_path, rel_id)
-                    if target:
-                            shape_data['hyperlink'] = target
-
-        # 이미지/비디오/오디오 확인
-        pic = shape.find('.//pic:pic', self.ns)
-        if pic is not None:
-            blip = pic.find('.//a:blip', self.ns)
-            if blip is not None:
-                embed = self._blip_embed_id(blip)
-                if embed:
-                    media = self.extract_media(zip_ref, slide_rels_path, embed, slide_num)
-                    if media:
-                        if media['type'] == 'video':
-                            shape_data['video'] = media['path']
-                        elif media['type'] == 'audio':
-                            shape_data['audio'] = media['path']
-                        else:
-                            shape_data['image'] = media['path']
-
-        if transform_chain:
-            shape_data['position'] = self._apply_transform_chain(shape_data['position'], transform_chain)
-        shape_data['position'] = self._ensure_position_defaults(shape_data['position'])
-
-        # 이미지 채우기 처리
-        if shape_data['fill'].get('type') == 'image':
-            rel_id = shape_data['fill'].get('rel_id')
-            if rel_id:
-                media = self.extract_media(zip_ref, slide_rels_path, rel_id, slide_num)
-                if media and media.get('type') == 'image':
-                    shape_data['image'] = media['path']
-                    shape_data['image_crop'] = shape_data['fill'].get('crop')
-                    shape_data['image_stretch'] = shape_data['fill'].get('stretch')
+        fill = shape_data['fill']
+        if fill.get('type') == 'image':
+            if fill.get('rel_id'):
+                shape_data['image'] = self.extract_media(zip_ref, rels_path, fill['rel_id'], self.slide_number)
+                shape_data['image_crop'] = fill.get('crop')
+                shape_data['image_stretch'] = fill.get('stretch')
+                self.logger.increment_image()
             shape_data['fill'] = {'type': 'none'}
 
         self.logger.increment_shape()
         return shape_data
 
-    # === 메인 변환 프로세스 ===
+    def _process_picture(self, pic, zip_ref, rels_path, transform_chain: List[Dict]) -> Dict:
+        """그림, 비디오, 오디오 처리"""
+        sp_pr = self.placeholders.shape_properties(pic)
+        non_visual = self._non_visual(pic)
+        element = {
+            'type': 'image',
+            'position': self._place(self.extract_shape_position(sp_pr), transform_chain),
+            'fill': self.extract_shape_fill(sp_pr),
+            'border': self.extract_shape_border(sp_pr),
+            'custom_geometry': self._picture_outline(sp_pr),
+            'shadow': self.effects.apply_shadow_effects(sp_pr),
+            'reflection': self.effects.apply_reflection_effects(sp_pr),
+            'hyperlink': self._resolve_link(non_visual.find('a:hlinkClick', self.ns), zip_ref, rels_path),
+            'shape_id': non_visual.get('id'),
+            'alt': non_visual.get('descr', ''),
+            'z_index': self._next_z_index()
+        }
 
-    def convert(self):
-        """메인 변환 프로세스 (Phase 2 통합)"""
-        self.logger.info(f"Starting conversion: {self.pptx_path.name}")
+        blip_fill = pic.find('p:blipFill', self.ns)
+        if blip_fill is not None:
+            element['image_crop'] = self._extract_source_crop(blip_fill)
+            element['image_stretch'] = blip_fill.find('a:stretch', self.ns) is not None
+            rel_id = self._blip_embed_id(blip_fill.find('a:blip', self.ns))
+            if rel_id:
+                element['image'] = self.extract_media(zip_ref, rels_path, rel_id, self.slide_number)
 
-        try:
-            self.theme_colors = self._default_theme_colors()
-            self.theme_fonts = self._default_theme_fonts()
-            self.theme_line_widths = []
-            self.font_stacks = {}
-            self.table_styles = {}
-            self.theme_background_fills = []
-            self.layout_background_cache.clear()
-            self.master_background_cache.clear()
-            self.layout_placeholder_cache.clear()
-            self.master_placeholder_cache.clear()
-            font_faces: List[str] = []
-            with zipfile.ZipFile(self.pptx_path, 'r') as zip_ref:
-                # 모듈 초기화
-                chart_extractor = ChartExtractor(zip_ref, self.logger)
-                shape_converter = ShapeGeometryConverter(self.ns, self.logger)
-                smartart_parser = SmartArtParser(zip_ref, self.ns, self.logger)
-                animation_handler = AnimationHandler(self.ns, self.logger)
-                font_manager = FontManager(zip_ref, self.output_dir, self.logger)
-                self._load_theme(zip_ref)
-                self._load_table_styles(zip_ref)
+        self._attach_playback(pic, element, zip_ref, rels_path)
+        if element.get('image') and not element.get('video') and not element.get('audio'):
+            self.logger.increment_image()
+        return element
 
-                # 슬라이드 크기 가져오기
-                try:
-                    pres_xml = ET.fromstring(zip_ref.read('ppt/presentation.xml'))
-                    sld_sz = pres_xml.find('.//p:sldSz', self.ns)
-                    if sld_sz is not None:
-                        self.slide_size['width'] = int(sld_sz.get('cx', self.slide_size['width']))
-                        self.slide_size['height'] = int(sld_sz.get('cy', self.slide_size['height']))
-
-                    slide_ids = pres_xml.findall('.//p:sldId', self.ns)
-                    self.logger.info(f"Found {len(slide_ids)} slide(s)")
-
-                    # 각 슬라이드 처리
-                    for idx, slide_id in enumerate(slide_ids, 1):
-                        self.logger.info(f"Processing slide {idx}...")
-                        try:
-                            self.process_slide(zip_ref, slide_id, idx, chart_extractor,
-                                              shape_converter, smartart_parser, animation_handler)
-                            self.logger.increment_slide()
-                        except Exception as e:
-                            self.logger.error(f"Failed to process slide {idx}", exception=e, slide_num=idx)
-                            # 계속 진행
-
-                except Exception as e:
-                    self.logger.critical("Failed to read presentation structure", exception=e)
-                    return None
-
-                # 폰트 추출
-                try:
-                    font_faces = font_manager.extract_embedded_fonts()
-                except Exception as font_exc:
-                    self.logger.warning(f"Embedded font extraction failed: {font_exc}")
-
-            # HTML 생성
-            html_output, css_output, js_output = self.generate_bundle(animation_handler, font_faces)
-            html_path = self.output_dir / f"{self.pptx_path.stem}.html"
-            css_path = self.output_dir / f"{self.pptx_path.stem}.css"
-            js_path = self.output_dir / f"{self.pptx_path.stem}.js"
-
-            html_path.write_text(html_output, encoding='utf-8')
-            css_path.write_text(css_output, encoding='utf-8')
-            js_path.write_text(js_output, encoding='utf-8')
-
-            self.logger.info(f"Conversion complete: {html_path}")
-            self.logger.print_summary()
-
-            # 상세 리포트 저장
-            report_path = self.output_dir / f"{self.pptx_path.stem}_report.md"
-            self.logger.save_detailed_report(report_path)
-
-            return html_path
-
-        except Exception as e:
-            self.logger.critical("Conversion failed", exception=e)
+    def _picture_outline(self, sp_pr) -> Optional[Dict]:
+        """사각형이 아닌 그림(원형 사진 등)만 윤곽으로 자른다"""
+        preset = sp_pr.find('a:prstGeom', self.ns) if sp_pr is not None else None
+        if preset is not None and preset.get('prst') == 'rect':
             return None
+        return self.shape_converter.extract_custom_geometry(sp_pr)
+
+    def _attach_playback(self, pic, element: Dict, zip_ref, rels_path) -> None:
+        """그림이 비디오/오디오의 표지이면 재생할 파일이나 외부 링크를 붙인다"""
+        for kind, tag in (('video', 'a:videoFile'), ('audio', 'a:audioFile')):
+            source = pic.find(f'p:nvPicPr/p:nvPr/{tag}', self.ns)
+            if source is None:
+                continue
+            embedded = pic.find('p:nvPicPr/p:nvPr//p14:media', self.ns)
+            rel_id = embedded.get(f'{REL_NS}embed') if embedded is not None else None
+            rel_id = rel_id or source.get(f'{REL_NS}link')
+            target, _ = self.resolve_relationship(zip_ref, rels_path, rel_id)
+            if target and target not in zip_ref.NameToInfo:
+                # 온라인 비디오는 표지를 누르면 원래 주소로 간다
+                url = safe_external_url(target)
+                element['hyperlink'] = {'url': url} if url and '://' in url else element['hyperlink']
+                self.logger.warning(f"The {kind} is linked, not stored in the deck: {target}",
+                                    slide_num=self.slide_number)
+                return
+            element[kind] = self.extract_media(zip_ref, rels_path, rel_id, self.slide_number)
+            if element[kind]:
+                playable = MEDIA_TYPES.get(Path(element[kind]).suffix.lower(), ('', False))[1]
+                if not playable:
+                    self.logger.warning(f"{Path(element[kind]).name} may not play in browsers. MP4 or MP3 is safest.",
+                                        slide_num=self.slide_number)
+                getattr(self.logger, f'increment_{kind}')()
+            return
+
+    def _process_graphic_frame(self, frame, zip_ref, rels_path, transform_chain: List[Dict],
+                               elements: List[Dict]) -> None:
+        """그래픽 프레임 처리 (차트, 테이블, SmartArt, 포함 개체의 미리 보기 그림)"""
+        position = self._frame_position(frame)
+        graphic_data = frame.find('a:graphic/a:graphicData', self.ns)
+        uri = (graphic_data.get('uri') or '') if graphic_data is not None else ''
+
+        if uri.endswith('/diagram'):
+            self._process_diagram(frame, zip_ref, rels_path, position, transform_chain, elements)
+            return
+
+        preview = frame.find('.//p:oleObj//p:pic', self.ns)
+        if preview is not None:
+            elements.append(self._process_picture(preview, zip_ref, rels_path, transform_chain))
+            return
+
+        element = self.extract_table(frame, zip_ref, rels_path)
+        if element is None:
+            config = self.charts.extract_chart_from_graphic_frame(frame, rels_path)
+            if config is None:
+                if not uri.endswith('/chart'):
+                    kind = uri.rstrip('/').rsplit('/', 1)[-1] or 'unknown'
+                    self.logger.warning(f"Embedded object skipped (type: {kind}). It has no picture to show in its place.",
+                                        slide_num=self.slide_number)
+                return
+            self.chart_counter += 1
+            element = {'type': 'chart', 'chart_config': config,
+                       'chart_id': f'chart_{self.slide_number}_{self.chart_counter}'}
+        element['position'] = self._place(position, transform_chain)
+        element['shape_id'] = self._non_visual(frame).get('id')
+        element['z_index'] = self._next_z_index()
+        elements.append(element)
+
+    def _frame_position(self, frame) -> Dict:
+        """프레임 좌표. 비어 있으면 상위 플레이스홀더의 위치를 쓴다."""
+        position = self.extract_shape_position(frame.find('p:xfrm', self.ns))
+        if position['width'] or position['height']:
+            return position
+        for ancestor in self.placeholders.ancestors(frame):
+            inherited = self.extract_shape_position(ancestor.find('p:spPr', self.ns))
+            if inherited['width']:
+                return inherited
+        return position
+
+    def _process_diagram(self, frame, zip_ref, rels_path, position: Dict,
+                         transform_chain: List[Dict], elements: List[Dict]) -> None:
+        """SmartArt를 미리 배치된 drawing 파트의 도형으로 그리고, 없으면 글만 목록으로 남긴다"""
+        data_path, drawing_path = self._resolve_diagram_paths(frame, zip_ref, rels_path)
+        drawing_xml = self._part(zip_ref, drawing_path)
+        if drawing_xml is None:
+            data_xml = self._part(zip_ref, data_path)
+            nodes = extract_nodes(data_xml) if data_xml is not None else []
+            self.logger.warning("SmartArt has no saved drawing, so only its text was kept",
+                                slide_num=self.slide_number)
+            if nodes:
+                elements.append({'type': 'smartart', 'nodes': nodes, 'z_index': self._next_z_index(),
+                                 'position': self._place(position, transform_chain)})
+                self.logger.increment_smartart()
+            return
+
+        # drawing 좌표는 프레임 원점 기준이므로 프레임 위치만큼 평행이동
+        chain = transform_chain + [{
+            'offset_x': position['x'], 'offset_y': position['y'],
+            'origin_x': 0.0, 'origin_y': 0.0, 'scale_x': 1.0, 'scale_y': 1.0, 'rotation': 0.0
+        }]
+        # 다이어그램 도형의 blip은 슬라이드가 아니라 drawing 파트의 관계를 참조한다
+        drawing_rels = rels_path_for(drawing_path)
+        if drawing_rels not in zip_ref.NameToInfo:
+            drawing_rels = rels_path
+        frame_id = self._non_visual(frame).get('id')
+        for shape in drawing_xml.findall('.//dsp:spTree/dsp:sp', self.ns):
+            element = self.process_shape(shape, zip_ref, drawing_rels, chain)
+            # drawing 안의 ID는 슬라이드 도형과 겹치므로 애니메이션 대상은 프레임이다
+            element.update({'shape_id': None, 'group_ids': [frame_id]})
+            elements.append(element)
+        self.logger.increment_smartart()
+
+    def _resolve_diagram_paths(self, frame, zip_ref, rels_path) -> Tuple[Optional[str], Optional[str]]:
+        """dgm:relIds → 데이터 파트 → dsp:dataModelExt 순으로 (데이터, drawing) 경로 해결"""
+        rel_ids = frame.find('.//{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds')
+        data_id = rel_ids.get(f'{REL_NS}dm') if rel_ids is not None else None
+        data_path, _ = self.resolve_relationship(zip_ref, rels_path, data_id) if data_id else (None, None)
+        data_xml = self._part(zip_ref, data_path)
+        if data_xml is None:
+            return None, None
+
+        extension = data_xml.find('.//dsp:dataModelExt', self.ns)
+        drawing_id = extension.get('relId') if extension is not None else None
+        drawing_path, _ = self.resolve_relationship(zip_ref, rels_path, drawing_id) if drawing_id else (None, None)
+        return data_path, drawing_path
 
     def _extract_group_transform(self, grp_sp) -> Dict:
         """그룹 도형 변환 정보 추출"""
@@ -2301,1051 +2136,183 @@ class EnhancedPPTXToHTMLV2:
             'ext_height': ext['height']
         }
 
-    def _process_picture(self, pic, zip_ref, slide_rels_path, idx, placeholder_context: Dict[str, Dict],
-                         transform_chain: Optional[List[Dict]], elements: List[Dict]):
-        """그림 도형 처리"""
-        transform_chain = transform_chain or []
-        sp_pr = pic.find('.//p:spPr', self.ns)
+    # === 메인 변환 프로세스 ===
 
-        element = {
-            'type': 'image',
-            'position': self.extract_shape_position(sp_pr),
-            'fill': {'type': 'none'},
-            'border': {'width': 0},
-            'paragraphs': [],
-            'image': None,
-            'video': None,
-            'audio': None,
-            'z_index': self._next_z_index()
-        }
-
-        element['position'] = self._apply_placeholder_inheritance(pic, element['position'], placeholder_context)
-        if element['position'].get('rotation') is None:
-            element['position']['rotation'] = 0.0
-        element['position'] = self._ensure_position_defaults(element['position'])
-
-        blip_fill = pic.find('.//p:blipFill', self.ns)
-        if blip_fill is not None:
-            element['image_crop'] = self._extract_source_crop(blip_fill)
-            element['image_stretch'] = blip_fill.find('a:stretch', self.ns) is not None
-
-        blip = pic.find('.//a:blip', self.ns)
-        if blip is not None:
-            embed = self._blip_embed_id(blip)
-            if embed:
-                media = self.extract_media(zip_ref, slide_rels_path, embed, idx)
-                if media:
-                    if media['type'] == 'video':
-                        element['type'] = 'video'
-                        element['video'] = media['path']
-                    elif media['type'] == 'audio':
-                        element['type'] = 'audio'
-                        element['audio'] = media['path']
-                    else:
-                        element['image'] = media['path']
-
-        if transform_chain:
-            element['position'] = self._apply_transform_chain(element['position'], transform_chain)
-        else:
-            element['position'] = self._align_position_to_pivot(element['position'])
-
-        elements.append(element)
-
-    def _process_graphic_frame(self, graphic_frame, zip_ref, slide_rels_path, idx,
-                               placeholder_context: Dict[str, Dict],
-                               chart_extractor, shape_converter, smartart_parser, animation_handler,
-                               transform_chain: Optional[List[Dict]], elements: List[Dict]):
-        """그래픽 프레임 처리 (차트, 테이블, SmartArt)"""
-        transform_chain = transform_chain or []
-
-        # 차트 처리
-        chart_config = chart_extractor.extract_chart_from_graphic_frame(graphic_frame, slide_rels_path)
-        if chart_config:
-            self.chart_counter += 1
-            position = self.extract_shape_position(graphic_frame.find('.//p:xfrm', self.ns))
-            position = self._apply_placeholder_inheritance(graphic_frame, position, placeholder_context)
-            if position.get('rotation') is None:
-                position['rotation'] = 0.0
-            position = self._ensure_position_defaults(position)
-            if transform_chain:
-                position = self._apply_transform_chain(position, transform_chain)
-            else:
-                position = self._align_position_to_pivot(position)
-
-            elements.append({
-                'type': 'chart',
-                'position': position,
-                'chart_config': chart_config,
-                'chart_id': f'chart_{idx}_{self.chart_counter}',
-                'z_index': self._next_z_index()
-            })
-            return
-
-        # 테이블 처리
-        table_data = self.extract_table(graphic_frame, zip_ref, slide_rels_path)
-        if table_data:
-            xfrm = graphic_frame.find('.//p:xfrm', self.ns)
-            position = self.extract_shape_position(xfrm)
-            position = self._apply_placeholder_inheritance(graphic_frame, position, placeholder_context)
-            if position.get('rotation') is None:
-                position['rotation'] = 0.0
-            position = self._ensure_position_defaults(position)
-            if transform_chain:
-                position = self._apply_transform_chain(position, transform_chain)
-            else:
-                position = self._align_position_to_pivot(position)
-            table_data['position'] = position
-            table_data['z_index'] = self._next_z_index()
-            elements.append(table_data)
-            return
-
-        # SmartArt 처리
-        graphic_data = graphic_frame.find('.//a:graphicData', self.ns)
-        if graphic_data is not None and (graphic_data.get('uri') or '').endswith('/diagram'):
-            self._process_diagram(graphic_frame, zip_ref, slide_rels_path, idx, placeholder_context,
-                                  shape_converter, animation_handler, transform_chain, elements)
-            return
-
-        smartart_data = smartart_parser.extract_smartart_text(graphic_frame, slide_rels_path)
-        if smartart_data:
-            xfrm = graphic_frame.find('.//p:xfrm', self.ns)
-            position = self.extract_shape_position(xfrm)
-            position = self._apply_placeholder_inheritance(graphic_frame, position, placeholder_context)
-            if position.get('rotation') is None:
-                position['rotation'] = 0.0
-            position = self._ensure_position_defaults(position)
-            if transform_chain:
-                position = self._apply_transform_chain(position, transform_chain)
-            else:
-                position = self._align_position_to_pivot(position)
-            smartart_data['position'] = position
-            smartart_data['z_index'] = self._next_z_index()
-            elements.append(smartart_data)
-
-    def _process_diagram(self, graphic_frame, zip_ref, slide_rels_path, idx,
-                         placeholder_context: Dict[str, Dict],
-                         shape_converter, animation_handler,
-                         transform_chain: Optional[List[Dict]], elements: List[Dict]):
-        """SmartArt를 미리 배치된 drawing 파트의 도형으로 렌더링"""
-        transform_chain = transform_chain or []
-
-        drawing_path = self._resolve_diagram_drawing_path(graphic_frame, zip_ref, slide_rels_path)
-        if not drawing_path:
-            self.logger.warning(f"SmartArt drawing part not found on slide {idx}")
-            return
-
+    def convert(self):
+        """메인 변환 프로세스. 성공하면 HTML 경로, 실패하면 None."""
+        self.logger.info(f"Starting conversion: {self.pptx_path.name}")
         try:
-            drawing_xml = ET.fromstring(zip_ref.read(drawing_path))
-        except (KeyError, ET.ParseError) as exc:
-            self.logger.warning(f"Failed to read SmartArt drawing {drawing_path}: {exc}")
-            return
+            check_presentation(self.pptx_path)
+            with zipfile.ZipFile(self.pptx_path, 'r') as zip_ref:
+                self.charts = ChartExtractor(
+                    zip_ref, self.logger,
+                    resolve_color=lambda fill: self._resolve_color(fill, self.theme_colors),
+                    theme_color=lambda name: self.theme_colors[name])
+                self.shape_converter = ShapeGeometryConverter(self.ns, self.logger)
+                self.effects = AnimationHandler(
+                    self.ns, self.logger, resolve_color=lambda elem: self._resolve_color(elem, self.theme_colors))
+                self._load_table_styles(zip_ref)
+                converted = self._convert_slides(zip_ref)
+                font_faces = FontManager(zip_ref, self.output_dir, self.logger).extract_embedded_fonts()
 
-        frame_position = self.extract_shape_position(graphic_frame.find('.//p:xfrm', self.ns))
-        frame_position = self._apply_placeholder_inheritance(graphic_frame, frame_position, placeholder_context)
-        frame_position = self._ensure_position_defaults(frame_position)
+            if not converted:
+                self.logger.critical("No slide could be converted")
+                return None
 
-        # drawing 좌표는 프레임 원점 기준이므로 프레임 위치만큼 평행이동
-        frame_transform = {
-            'offset_x': frame_position['x'],
-            'offset_y': frame_position['y'],
-            'origin_x': 0.0,
-            'origin_y': 0.0,
-            'scale_x': 1.0,
-            'scale_y': 1.0,
-            'rotation': 0.0
-        }
-        chain = list(transform_chain) + [frame_transform]
+            html_path = self._write_bundle(font_faces)
+            self.logger.info(f"Conversion complete: {html_path}")
+            self.logger.print_summary()
+            self.logger.save_detailed_report(self.output_dir / f"{self.pptx_path.stem}_report.md")
+            return html_path
+        except InputError as exc:
+            self.logger.critical(str(exc))
+        except Exception as exc:
+            self.logger.critical("Conversion failed", exception=exc)
+        return None
 
-        # 다이어그램 도형의 blip은 슬라이드가 아니라 drawing 파트의 관계를 참조한다
-        drawing_rels_path = drawing_path.replace('diagrams/', 'diagrams/_rels/') + '.rels'
-        try:
-            zip_ref.getinfo(drawing_rels_path)
-        except KeyError:
-            drawing_rels_path = slide_rels_path
+    def _convert_slides(self, zip_ref) -> int:
+        """모든 슬라이드를 변환하고 성공한 장수를 돌려준다"""
+        presentation = self._part(zip_ref, 'ppt/presentation.xml')
+        size = presentation.find('p:sldSz', self.ns)
+        if size is not None:
+            self.slide_size = {'width': int(size.get('cx')), 'height': int(size.get('cy'))}
+        self.default_text_style = presentation.find('p:defaultTextStyle', self.ns)
 
-        shape_count = 0
-        for sp in drawing_xml.findall('.//dsp:spTree/dsp:sp', self.ns):
+        slides = []
+        for slide_id in presentation.findall('p:sldIdLst/p:sldId', self.ns):
+            path, _ = self.resolve_relationship(
+                zip_ref, 'ppt/_rels/presentation.xml.rels', slide_id.get(f'{REL_NS}id'))
+            slide_xml = self._part(zip_ref, path)
+            hidden = slide_xml is not None and slide_xml.get('show') in ('0', 'false')
+            if hidden and self.skip_hidden:
+                self.logger.info(f"Left out hidden slide {path}")
+                continue
+            slides.append(path)
+            if hidden:
+                self.logger.warning("Hidden in PowerPoint but included here. The \"skip hidden slides\" option leaves it out.",
+                                    slide_num=len(slides))
+
+        self.slide_count = len(slides)
+        self.slide_numbers = {path: number for number, path in enumerate(slides, 1)}
+        self.logger.info(f"Found {len(slides)} slide(s)")
+
+        converted = 0
+        for number, path in enumerate(slides, 1):
+            self.on_progress(number, len(slides))
             try:
-                elements.append(
-                    self.process_shape(sp, zip_ref, drawing_rels_path, idx,
-                                       shape_converter, animation_handler,
-                                       {}, transform_chain=chain)
-                )
-                shape_count += 1
+                self.slides_data.append(self.process_slide(zip_ref, path, number))
+                self.logger.increment_slide()
+                converted += 1
             except Exception as exc:
-                self.logger.warning(f"SmartArt shape skipped on slide {idx}: {exc}")
+                self.logger.error("Slide could not be converted", exception=exc, slide_num=number)
+                # 뒤 슬라이드의 번호와 링크가 밀리지 않도록 빈 자리를 남긴다
+                self.slides_data.append({'number': number, 'title': 'Slide could not be converted',
+                                         'background': {'type': 'solid', 'color': '#FFFFFF'}, 'elements': []})
+        self.logger.current_slide = None
+        return converted
 
-        if shape_count:
-            self.logger.increment_smartart()
-            self.logger.debug(f"Rendered SmartArt with {shape_count} shapes from {drawing_path}")
-
-    def _resolve_diagram_drawing_path(self, graphic_frame, zip_ref, slide_rels_path) -> Optional[str]:
-        """dgm:relIds → 데이터 파트 → dsp:dataModelExt 순으로 drawing 파트 경로 해결"""
-        rel_ids = graphic_frame.find(
-            './/{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds')
-        if rel_ids is None:
-            return None
-
-        data_rel_id = rel_ids.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}dm')
-        if not data_rel_id:
-            return None
-
-        data_target, _ = self.resolve_relationship(zip_ref, slide_rels_path, data_rel_id)
-        if not data_target:
-            return None
-
-        try:
-            data_xml = ET.fromstring(zip_ref.read(f"ppt/{data_target.replace('..', '').lstrip('/')}"))
-        except (KeyError, ET.ParseError):
-            return None
-
-        model_ext = data_xml.find('.//dsp:dataModelExt', self.ns)
-        if model_ext is None or not model_ext.get('relId'):
-            return None
-
-        drawing_target, _ = self.resolve_relationship(zip_ref, slide_rels_path, model_ext.get('relId'))
-        if not drawing_target:
-            return None
-
-        return f"ppt/{drawing_target.replace('..', '').lstrip('/')}"
-
-    def _process_group(self, grp_sp, zip_ref, slide_rels_path, idx, placeholder_context: Dict[str, Dict],
-                       chart_extractor, shape_converter, smartart_parser,
-                       animation_handler, elements: List[Dict], transform_chain: Optional[List[Dict]],
-                       skip_placeholders: bool = False):
-        """그룹 도형 처리"""
-        transform_chain = transform_chain or []
-        if skip_placeholders:
-            ph = grp_sp.find('.//p:nvGrpSpPr/p:nvPr/p:ph', self.ns)
-            if ph is not None:
-                return
-        group_transform = self._extract_group_transform(grp_sp)
-        new_chain = transform_chain + [group_transform]
-
-        for child in grp_sp:
-            tag = self._strip_namespace(child.tag)
-            if tag in {'nvGrpSpPr', 'grpSpPr'}:
-                continue
-            if skip_placeholders:
-                ph_elem = child.find('.//p:nvPr/p:ph', self.ns)
-                if ph_elem is not None:
-                    continue
-
-            if tag in {'sp', 'cxnSp'}:
-                elements.append(
-                    self.process_shape(child, zip_ref, slide_rels_path, idx,
-                                       shape_converter, animation_handler,
-                                       placeholder_context, transform_chain=new_chain)
-                )
-            elif tag == 'pic':
-                self._process_picture(child, zip_ref, slide_rels_path, idx,
-                                      placeholder_context, new_chain, elements)
-            elif tag == 'graphicFrame':
-                self._process_graphic_frame(child, zip_ref, slide_rels_path, idx,
-                                            placeholder_context, chart_extractor, shape_converter,
-                                            smartart_parser, animation_handler, new_chain, elements)
-            elif tag == 'grpSp':
-                self._process_group(child, zip_ref, slide_rels_path, idx,
-                                    placeholder_context, chart_extractor, shape_converter, smartart_parser,
-                                    animation_handler, elements, new_chain, skip_placeholders=skip_placeholders)
-
-    def _process_sp_tree(self, container, zip_ref, slide_rels_path, idx, placeholder_context: Dict[str, Dict],
-                         chart_extractor, shape_converter, smartart_parser,
-                         animation_handler, elements: List[Dict], transform_chain: Optional[List[Dict]] = None,
-                         skip_placeholders: bool = False):
-        """슬라이드 spTree 재귀 처리"""
-        transform_chain = transform_chain or []
-
-        for child in container:
-            tag = self._strip_namespace(child.tag)
-            if tag in {'nvGrpSpPr', 'grpSpPr'}:
-                continue
-            if skip_placeholders:
-                ph_elem = child.find('.//p:nvPr/p:ph', self.ns)
-                if ph_elem is not None:
-                    continue
-
-            if tag in {'sp', 'cxnSp'}:
-                elements.append(
-                    self.process_shape(child, zip_ref, slide_rels_path, idx,
-                                       shape_converter, animation_handler,
-                                       placeholder_context, transform_chain=transform_chain)
-                )
-            elif tag == 'pic':
-                self._process_picture(child, zip_ref, slide_rels_path, idx,
-                                      placeholder_context, transform_chain, elements)
-            elif tag == 'graphicFrame':
-                self._process_graphic_frame(child, zip_ref, slide_rels_path, idx,
-                                            placeholder_context, chart_extractor, shape_converter,
-                                            smartart_parser, animation_handler, transform_chain, elements)
-            elif tag == 'grpSp':
-                self._process_group(child, zip_ref, slide_rels_path, idx,
-                                    placeholder_context, chart_extractor, shape_converter, smartart_parser,
-                                    animation_handler, elements, transform_chain, skip_placeholders=skip_placeholders)
-
-    def process_slide(self, zip_ref, slide_id, idx, chart_extractor,
-                      shape_converter, smartart_parser, animation_handler):
-        """단일 슬라이드 처리"""
-        slide_rel_id = slide_id.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
-
-        # 슬라이드 경로 찾기
-        pres_rels = ET.fromstring(zip_ref.read('ppt/_rels/presentation.xml.rels'))
-        slide_path = None
-
-        for rel in pres_rels.findall('.//{http://schemas.openxmlformats.org/package/2006/relationships}Relationship'):
-            if rel.get('Id') == slide_rel_id:
-                slide_path = f"ppt/{rel.get('Target')}"
-                break
-
-        if not slide_path:
-            raise Exception(f"Slide path not found for ID: {slide_rel_id}")
-
-        # 슬라이드 파싱
-        slide_rels_path = slide_path.replace('slides/', 'slides/_rels/').replace('.xml', '.xml.rels')
-
-        slide_xml = ET.fromstring(zip_ref.read(slide_path))
-
-        layout_path = self._get_related_slide_layout(zip_ref, slide_rels_path)
-        master_path = self._get_layout_master_path(zip_ref, layout_path) if layout_path else None
-
-        # 배경 추출
-        background = self._resolve_background(zip_ref, slide_xml, slide_rels_path)
-
-        # Phase 2: 애니메이션 추출
-        animations = animation_handler.extract_slide_animations(slide_xml)
-
-        placeholder_context = self._build_placeholder_context(zip_ref, slide_rels_path, layout_path=layout_path)
-
-        # 모든 요소 처리
-        elements = []
-
-        # z-index 초기화
+    def process_slide(self, zip_ref, slide_path: str, number: int) -> Dict:
+        """단일 슬라이드 처리: 상속 준비 → 마스터/레이아웃 장식 → 슬라이드 내용"""
+        self.slide_number = self.logger.current_slide = number
         self.z_index_counter = 1
+        layout_path = self._related_part(zip_ref, slide_path, 'slideLayout')
+        master_path = self._related_part(zip_ref, layout_path, 'slideMaster')
+        slide_xml, layout_xml, master_xml = (
+            self._part(zip_ref, path) for path in (slide_path, layout_path, master_path))
+        if slide_xml is None:
+            raise ValueError(f"Slide part is missing: {slide_path}")
 
-        # 템플릿 요소(마스터 → 레이아웃 순) 추가
-        if master_path:
-            master_rels_path = master_path.replace('slideMasters/', 'slideMasters/_rels/').replace('.xml', '.xml.rels')
-            elements.extend(
-                self._extract_template_elements(
-                    zip_ref,
-                    master_path,
-                    master_rels_path,
-                    idx,
-                    chart_extractor,
-                    shape_converter,
-                    smartart_parser,
-                    animation_handler
-                )
-            )
+        theme_path = self._apply_theme(zip_ref, master_path, layout_xml, slide_xml)
+        self.placeholders = PlaceholderContext(layout_xml, master_xml, self.default_text_style)
 
-        if layout_path:
-            layout_rels_path = layout_path.replace('slideLayouts/', 'slideLayouts/_rels/').replace('.xml', '.xml.rels')
-            elements.extend(
-                self._extract_template_elements(
-                    zip_ref,
-                    layout_path,
-                    layout_rels_path,
-                    idx,
-                    chart_extractor,
-                    shape_converter,
-                    smartart_parser,
-                    animation_handler
-                )
-            )
+        elements: List[Dict] = []
+        # showMasterSp="0"은 상위 파트의 장식을 숨긴다
+        show_layout = slide_xml.get('showMasterSp') not in ('0', 'false')
+        show_master = show_layout and layout_xml is not None and layout_xml.get('showMasterSp') not in ('0', 'false')
+        for part_xml, path, visible in ((master_xml, master_path, show_master), (layout_xml, layout_path, show_layout)):
+            tree = part_xml.find('p:cSld/p:spTree', self.ns) if part_xml is not None and visible else None
+            if tree is not None:
+                self._process_children(tree, zip_ref, rels_path_for(path), elements, [], is_template=True)
 
-        sp_tree = slide_xml.find('.//p:cSld/p:spTree', self.ns)
-        if sp_tree is not None:
-            self._process_sp_tree(sp_tree, zip_ref, slide_rels_path, idx, placeholder_context,
-                                  chart_extractor, shape_converter, smartart_parser,
-                                  animation_handler, elements, transform_chain=[])
+        first_own = len(elements)
+        tree = slide_xml.find('p:cSld/p:spTree', self.ns)
+        if tree is not None:
+            self._process_children(tree, zip_ref, rels_path_for(slide_path), elements, [])
+        self._attach_animations(elements[first_own:], self.effects.extract_slide_animations(slide_xml))
 
-        self.slides_data.append({
-            'number': idx,
-            'background': background,
-            'elements': elements,
-            'animations': animations
-        })
+        return {
+            'number': number,
+            'title': self._slide_title(tree),
+            'background': self._resolve_background(zip_ref, slide_path, layout_path, master_path,
+                                                   theme_path=theme_path),
+            'elements': elements
+        }
 
-        self.logger.debug(f"Slide {idx}: {len(elements)} element(s) extracted")
+    @staticmethod
+    def _attach_animations(elements: List[Dict], effects: Dict[str, Dict]) -> None:
+        """도형 자신 또는 도형이 속한 그룹의 효과를 붙인다"""
+        for element in elements:
+            for target in [element.get('shape_id')] + element.get('group_ids', []):
+                if target in effects:
+                    element['animation'] = effects[target]
+                    break
+
+    def _slide_title(self, tree: Optional[ET.Element]) -> str:
+        """목차와 화면 낭독기에 쓰는 제목 플레이스홀더의 글"""
+        for shape in (tree if tree is not None else ()):
+            ph = placeholder_of(shape)
+            if ph is not None and ph.get('type') in ('title', 'ctrTitle'):
+                return ' '.join(''.join(t.text or '' for t in shape.iterfind('.//a:t', self.ns)).split())
+        return ''
 
     # === HTML 생성 (Phase 2 통합) ===
 
-    def _generate_html_legacy(self, animation_handler):
-        """[Deprecated] Phase 2 HTML 생성 로직"""
-        slide_width = self.emu_to_layout_px(self.slide_size['width'])
-        slide_height = self.emu_to_layout_px(self.slide_size['height'])
-
-        # Phase 2: 각 슬라이드 HTML 생성
-        slides_html = []
-
-        for slide in self.slides_data:
-            # 배경 스타일
-            bg = slide['background']
-            bg_style = f"background-color: {bg['color']}"
-            if bg['type'] == 'gradient' and bg['gradient']:
-                gradient_stops = ', '.join([f"{color} {pos*100}%" for pos, color in bg['gradient']])
-                bg_style = f"background: linear-gradient(135deg, {gradient_stops})"
-
-            # 요소 HTML 생성
-            elements_html = []
-            for element in slide['elements']:
-                if element.get('type') == 'chart':
-                    # Phase 2: Chart.js 차트
-                    chart_extractor = ChartExtractor(None, self.logger)
-                    chart_html = chart_extractor.generate_chartjs_html(
-                        element['chart_config'],
-                        element['chart_id'],
-                        element['position'],
-                        slide_width,
-                        slide_height
-                    )
-                    elements_html.append(chart_html)
-
-                elif element.get('type') == 'smartart':
-                    # Phase 2: SmartArt
-                    smartart_parser = SmartArtParser(None, self.ns, self.logger)
-                    smartart_html = smartart_parser.generate_smartart_html(
-                        element,
-                        element['position'],
-                        slide_width,
-                        slide_height
-                    )
-                    elements_html.append(smartart_html)
-
-                elif element.get('custom_geometry'):
-                    # Phase 2: 커스텀 도형 (SVG)
-                    shape_converter = ShapeGeometryConverter(self.ns, self.logger)
-                    svg_html = shape_converter.generate_svg_html(
-                        element['custom_geometry'],
-                        element['position'],
-                        element.get('fill', {}),
-                        element.get('border', {}),
-                        element.get('z_index', 1),
-                        element.get('shadow'),
-                        element.get('reflection')
-                    )
-                    elements_html.append(svg_html)
-
-                else:
-                    # 기존 도형/테이블 렌더링
-                    shape_html = self.generate_element_html(element, slide_width, slide_height)
-                    elements_html.append(shape_html)
-
-            slides_html.append(f'''
-            <div class="slide" data-slide="{slide['number']}" style="{bg_style}">
-                <div class="slide-container">
-                    {''.join(elements_html)}
-                </div>
-                <div class="slide-number">Slide {slide['number']}</div>
-            </div>
-            ''')
-
-        # Phase 2: CSS 애니메이션
-        animation_css = animation_handler.generate_css_animations()
-
-        # 완전한 HTML
-        html = f'''<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{self.pptx_path.stem}</title>
-    <!-- Chart.js CDN -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js"></script>
-    <style>
-        * {{
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }}
-
-        body {{
-            font-family: Arial, sans-serif;
-            background: #1a1a1a;
-            overflow: hidden;
-        }}
-
-        #presentation {{
-            width: 100vw;
-            height: 100vh;
-            position: relative;
-        }}
-
-        .slide {{
-            width: 100%;
-            height: 100%;
-            display: none;
-            position: absolute;
-            top: 0;
-            left: 0;
-        }}
-
-        .slide.active {{
-            display: block;
-            animation: slideIn 0.5s ease-out;
-        }}
-
-        @keyframes slideIn {{
-            from {{
-                opacity: 0;
-                transform: translateX(50px);
-            }}
-            to {{
-                opacity: 1;
-                transform: translateX(0);
-            }}
-        }}
-
-        .slide-container {{
-            width: {slide_width}px;
-            height: {slide_height}px;
-            position: absolute;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
-            max-width: 90vw;
-            max-height: 90vh;
-        }}
-
-        @media (max-aspect-ratio: {int(slide_width)}/{int(slide_height)}) {{
-            .slide-container {{
-                width: 90vw;
-                height: auto;
-            }}
-        }}
-
-        @media (min-aspect-ratio: {int(slide_width)}/{int(slide_height)}) {{
-            .slide-container {{
-                width: auto;
-                height: 90vh;
-            }}
-        }}
-
-        .slide-number {{
-            position: absolute;
-            bottom: 20px;
-            right: 30px;
-            font-size: 1rem;
-            color: rgba(255,255,255,0.7);
-            z-index: 1000;
-        }}
-
-        .controls {{
-            position: fixed;
-            bottom: 40px;
-            left: 50%;
-            transform: translateX(-50%);
-            display: flex;
-            gap: 20px;
-            z-index: 2000;
-        }}
-
-        .controls button {{
-            background: rgba(255, 255, 255, 0.2);
-            border: 2px solid rgba(255, 255, 255, 0.3);
-            color: white;
-            padding: 12px 24px;
-            font-size: 1rem;
-            cursor: pointer;
-            border-radius: 8px;
-            transition: all 0.3s ease;
-            backdrop-filter: blur(10px);
-        }}
-
-        .controls button:hover {{
-            background: rgba(255, 255, 255, 0.3);
-            transform: scale(1.05);
-        }}
-
-        .controls button:disabled {{
-            opacity: 0.3;
-            cursor: not-allowed;
-        }}
-
-        .progress-bar {{
-            position: fixed;
-            top: 0;
-            left: 0;
-            height: 4px;
-            background: #4CAF50;
-            width: 0%;
-            transition: width 0.3s ease;
-            z-index: 2000;
-        }}
-
-        /* Phase 2: Chart container */
-        .chart-container {{
-            position: relative;
-        }}
-
-        {animation_css}
-    </style>
-</head>
-<body>
-    <div class="progress-bar" id="progress"></div>
-
-    <div id="presentation">
-        {''.join(slides_html)}
-    </div>
-
-    <div class="controls">
-        <button id="prev" onclick="prevSlide()">← Previous</button>
-        <button id="next" onclick="nextSlide()">Next →</button>
-    </div>
-
-    <script>
-        let currentSlide = 0;
-        const slides = document.querySelectorAll('.slide');
-        const totalSlides = slides.length;
-
-        function showSlide(n) {{
-            slides.forEach(slide => slide.classList.remove('active'));
-
-            if (n >= totalSlides) {{
-                currentSlide = totalSlides - 1;
-            }} else if (n < 0) {{
-                currentSlide = 0;
-            }} else {{
-                currentSlide = n;
-            }}
-
-            slides[currentSlide].classList.add('active');
-
-            const progress = ((currentSlide + 1) / totalSlides) * 100;
-            document.getElementById('progress').style.width = progress + '%';
-
-            document.getElementById('prev').disabled = currentSlide === 0;
-            document.getElementById('next').disabled = currentSlide === totalSlides - 1;
-
-            // 슬라이드 변경 이벤트 발생
-            const event = new Event('slideChanged');
-            document.dispatchEvent(event);
-        }}
-
-        function nextSlide() {{
-            showSlide(currentSlide + 1);
-        }}
-
-        function prevSlide() {{
-            showSlide(currentSlide - 1);
-        }}
-
-        document.addEventListener('keydown', (e) => {{
-            if (e.key === 'ArrowRight' || e.key === ' ') {{
-                nextSlide();
-            }} else if (e.key === 'ArrowLeft') {{
-                prevSlide();
-            }}
-        }});
-
-        showSlide(0);
-    </script>
-</body>
-</html>'''
-
-        return html
-
-    def generate_bundle(self, animation_handler, font_faces: List[str]) -> Tuple[str, str, str]:
-        """HTML/CSS/JS 번들 생성"""
-        slide_width = self.emu_to_layout_px(self.slide_size['width'])
-        slide_height = self.emu_to_layout_px(self.slide_size['height'])
-
-        slides_markup: List[str] = []
-        total_slides = len(self.slides_data)
-
-        smartart_parser = SmartArtParser(None, self.ns, self.logger)
-        shape_converter = ShapeGeometryConverter(self.ns, self.logger)
-
-        for index, slide in enumerate(self.slides_data, start=1):
-            bg_style = self._build_background_style(slide['background'])
-            elements_html: List[str] = []
-
-            for element in slide['elements']:
-                if element.get('type') == 'chart':
-                    elements_html.append(self._build_chart_element(element))
-                elif element.get('type') == 'smartart':
-                    elements_html.append(
-                        smartart_parser.generate_smartart_html(
-                            element,
-                            element['position'],
-                            slide_width,
-                            slide_height,
-                            absolute=True,
-                            z_index=element.get('z_index', 1)
-                        )
-                    )
-                else:
-                    elements_html.append(self.generate_element_html(element, slide_width, slide_height))
-
-            slides_markup.append(
-                f'<div class="slide{" active" if index == 1 else ""}" '
-                f'data-slide="{index}" style="{bg_style}">'
-                f'{"".join(elements_html)}'
-                f'<div class="slide-number">{index} / {total_slides}</div>'
-                '</div>'
-            )
-
-        animation_css = animation_handler.generate_css_animations()
-
-        base_css = f"""
-:root {{
-    --slide-width: {slide_width:.2f}px;
-    --slide-height: {slide_height:.2f}px;
-{chr(10).join(f'    --font-{slug}: {stack};' for slug, stack in sorted(self.font_stacks.items()))}
-}}
-
-* {{
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-}}
-
-body {{
-    font-family: 'Arial', sans-serif;
-    background-color: #1a1a1a;
-    color: #111;
-    width: 100vw;
-    height: 100vh;
-    overflow: hidden;
-}}
-
-#presentation {{
-    position: relative;
-    width: 100vw;
-    height: 100vh;
-    display: flex;
-    flex-direction: column;
-}}
-
-.stage-wrapper {{
-    flex: 1 1 auto;
-    position: relative;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-}}
-
-.slide-stage {{
-    width: var(--slide-width);
-    height: var(--slide-height);
-    position: relative;
-    flex: 0 0 auto;
-    transform-origin: center center;
-}}
-
-.slide {{
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: var(--slide-width);
-    height: var(--slide-height);
-    overflow: hidden;
-    display: none;
-}}
-
-.slide.active {{
-    display: block;
-}}
-
-.slide-number {{
-    position: absolute;
-    right: 24px;
-    bottom: 16px;
-    background: rgba(17, 17, 17, 0.35);
-    color: #ffffff;
-    padding: 6px 12px;
-    border-radius: 12px;
-    font-size: 13px;
-    backdrop-filter: blur(6px);
-}}
-
-.ppt-element {{
-    position: absolute;
-    overflow: visible;
-}}
-
-.ppt-shape {{
-    position: absolute;
-    inset: 0;
-    display: block;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
-}}
-
-.ppt-shape path {{
-    vector-effect: non-scaling-stroke;
-}}
-
-.ppt-text-block {{
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    overflow: visible;
-}}
-
-.ppt-text-inner {{
-    width: 100%;
-    flex: 0 0 auto;
-    white-space: normal;
-}}
-
-.ppt-link {{
-    text-decoration: none;
-    color: inherit;
-    display: block;
-}}
-
-.ppt-table {{
-    background-color: transparent;
-}}
-
-.ppt-table td, .ppt-table th {{
-    white-space: pre-wrap;
-}}
-
-.chart-element {{
-    pointer-events: auto;
-}}
-
-.chart-element canvas {{
-    width: 100%;
-    height: 100%;
-}}
-
-.ppt-paragraph {{
-    color: inherit;
-}}
-
-.ppt-bullet {{
-    display: inline-block;
-    line-height: 1;
-}}
-
-.controls {{
-    display: flex;
-    gap: 16px;
-    justify-content: center;
-    padding: 12px 0 24px;
-}}
-
-.controls button {{
-    background: rgba(255, 255, 255, 0.18);
-    border: 1px solid rgba(255, 255, 255, 0.3);
-    color: #ffffff;
-    padding: 10px 22px;
-    font-size: 15px;
-    cursor: pointer;
-    border-radius: 10px;
-    transition: all 0.25s ease;
-    backdrop-filter: blur(8px);
-}}
-
-.controls button:hover {{
-    background: rgba(255, 255, 255, 0.28);
-}}
-
-.controls button:disabled {{
-    opacity: 0.35;
-    cursor: not-allowed;
-}}
-
-.progress-bar {{
-    position: absolute;
-    top: 0;
-    left: 0;
-    height: 4px;
-    background: #4CAF50;
-    width: 0;
-    transition: width 0.3s ease;
-    z-index: 5;
-}}
-""".strip()
-
-        css_sections: List[str] = []
-        if font_faces:
-            css_sections.append('\n'.join(font_faces))
-        if base_css:
-            css_sections.append(base_css)
-        if animation_css:
-            css_sections.append(animation_css)
-        css_content = '\n\n'.join(css_sections)
-
-        base_js = f"""
-(function() {{
-    const slideWidth = {slide_width:.2f};
-    const slideHeight = {slide_height:.2f};
-    let currentSlide = 0;
-    const slides = Array.from(document.querySelectorAll('.slide'));
-    const stage = document.querySelector('.slide-stage');
-    const progress = document.getElementById('progress');
-    const totalSlides = slides.length;
-    const prevBtn = document.getElementById('prev');
-    const nextBtn = document.getElementById('next');
-
-    function applyScale() {{
-        if (!stage || !stage.parentElement) {{
-            return;
-        }}
-        const wrapper = stage.parentElement;
-        const scaleX = wrapper.clientWidth / slideWidth;
-        const scaleY = wrapper.clientHeight / slideHeight;
-        const scale = Math.min(scaleX, scaleY);
-        stage.style.transform = `scale(${{scale}})`;
-    }}
-
-    function updateControls() {{
-        if (prevBtn) prevBtn.disabled = currentSlide === 0;
-        if (nextBtn) nextBtn.disabled = currentSlide === totalSlides - 1;
-        if (progress) {{
-            progress.style.width = `${{((currentSlide + 1) / totalSlides) * 100}}%`;
-        }}
-    }}
-
-    function initializeCharts() {{
-        if (typeof Chart === 'undefined') {{
-            return;
-        }}
-        document.querySelectorAll('canvas[data-chart-config]').forEach(canvas => {{
-            if (canvas.dataset.initialized === '1') {{
-                return;
-            }}
-            try {{
-                const config = JSON.parse(canvas.dataset.chartConfig);
-                new Chart(canvas.getContext('2d'), config);
-                canvas.dataset.initialized = '1';
-            }} catch (error) {{
-                console.error('Chart initialization failed', error);
-            }}
-        }});
-    }}
-
-    function slideFromUrl() {{
-        const requested = parseInt(new URLSearchParams(window.location.search).get('slide'), 10);
-        if (Number.isNaN(requested)) {{
-            return 0;
-        }}
-        return Math.min(totalSlides, Math.max(1, requested)) - 1;
-    }}
-
-    function syncUrl(replace) {{
-        const url = new URL(window.location.href);
-        url.searchParams.set('slide', String(currentSlide + 1));
-        const state = {{ slide: currentSlide }};
-        try {{
-            if (replace) {{
-                history.replaceState(state, '', url);
-            }} else {{
-                history.pushState(state, '', url);
-            }}
-        }} catch (error) {{
-            // file:// 로 열면 origin 이 null 이라 history API 가 거부한다
-        }}
-    }}
-
-    function showSlide(index) {{
-        if (index < 0 || index >= totalSlides || index === currentSlide) {{
-            return;
-        }}
-        slides[currentSlide].classList.remove('active');
-        currentSlide = index;
-        slides[currentSlide].classList.add('active');
-        updateControls();
-        initializeCharts();
-        syncUrl(false);
-    }}
-
-    if (prevBtn) {{
-        prevBtn.addEventListener('click', () => showSlide(currentSlide - 1));
-    }}
-    if (nextBtn) {{
-        nextBtn.addEventListener('click', () => showSlide(currentSlide + 1));
-    }}
-
-    document.addEventListener('keydown', event => {{
-        if (event.key === 'ArrowRight' || event.key === 'PageDown' || event.key === ' ') {{
-            event.preventDefault();
-            showSlide(Math.min(totalSlides - 1, currentSlide + 1));
-        }} else if (event.key === 'ArrowLeft' || event.key === 'PageUp') {{
-            event.preventDefault();
-            showSlide(Math.max(0, currentSlide - 1));
-        }}
-    }});
-
-    window.addEventListener('resize', () => requestAnimationFrame(applyScale));
-
-    window.addEventListener('popstate', () => {{
-        const target = slideFromUrl();
-        if (target === currentSlide) {{
-            return;
-        }}
-        slides[currentSlide].classList.remove('active');
-        currentSlide = target;
-        slides[currentSlide].classList.add('active');
-        updateControls();
-        initializeCharts();
-    }});
-
-    window.addEventListener('load', () => {{
-        currentSlide = slideFromUrl();
-        slides.forEach((slide, idx) => slide.classList.toggle('active', idx === currentSlide));
-        updateControls();
-        applyScale();
-        initializeCharts();
-        syncUrl(true);
-    }});
-
-    window.showSlide = showSlide;
-    window.nextSlide = () => showSlide(currentSlide + 1);
-    window.prevSlide = () => showSlide(currentSlide - 1);
-}})();
-""".strip()
-
-        html_content = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{self.pptx_path.stem}</title>
-    <link rel="stylesheet" href="{self.pptx_path.stem}.css">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js" defer></script>
-    <script src="{self.pptx_path.stem}.js" defer></script>
-</head>
-<body>
-    <div id="presentation" data-slide-count="{total_slides}">
-        <div class="progress-bar" id="progress"></div>
-        <div class="stage-wrapper">
-            <div class="slide-stage">
-                {(chr(10) + ' ' * 16).join(slides_markup)}
-            </div>
-        </div>
-        <div class="controls">
-            <button id="prev" type="button">← Previous</button>
-            <button id="next" type="button">Next →</button>
-        </div>
-    </div>
-</body>
-</html>
-""".strip()
-
-        return html_content, css_content, base_js
-
-    def generate_element_html(self, element, slide_width, slide_height) -> str:
-        """요소 HTML 생성 (도형, 텍스트, 미디어 등)"""
-        if element.get('type') == 'table':
-            return self.generate_table_html(element, slide_width, slide_height)
-
+    def _write_bundle(self, font_faces: List[str]) -> Path:
+        """슬라이드 데이터를 HTML/CSS/JS 파일로 저장"""
+        stem = self.pptx_path.stem
+        width = self.emu_to_layout_px(self.slide_size['width'])
+        height = self.emu_to_layout_px(self.slide_size['height'])
+        slides = [self._build_slide(slide) for slide in self.slides_data]
+        scripts = [f'{stem}.js']
+        if self.chart_counter:
+            scripts.insert(0, vendor_chart_script(self.output_dir))
+
+        language = self.languages.most_common(1)[0][0] if self.languages else 'en'
+        page = build_page(title=stem, language=language, slides=slides, width=width, height=height,
+                          stylesheet=f'{stem}.css', scripts=scripts)
+        html_path = self.output_dir / f'{stem}.html'
+        html_path.write_text(page, encoding='utf-8')
+        (self.output_dir / f'{stem}.css').write_text(
+            build_stylesheet(width, height, self.font_stacks, font_faces), encoding='utf-8')
+        (self.output_dir / f'{stem}.js').write_text(viewer_script(), encoding='utf-8')
+        return html_path
+
+    def _build_slide(self, slide: Dict) -> str:
+        """슬라이드 한 장의 마크업"""
+        self.slide_number = slide['number']
+        parts = []
+        for element in slide['elements']:
+            if element['type'] == 'chart':
+                parts.append(self._build_chart_element(element))
+            elif element['type'] == 'smartart':
+                parts.append(render_nodes(element['nodes'], element['position'], element['z_index']))
+            elif element['type'] == 'table':
+                parts.append(self.generate_table_html(element))
+            else:
+                parts.append(self.generate_element_html(element))
+
+        number = slide['number']
+        label = f"Slide {number}" + (f": {slide['title']}" if slide['title'] else '')
+        return (
+            f'<section class="slide{" active" if number == 1 else ""}" data-slide="{number}" '
+            f'aria-label="{html.escape(label, quote=True)}" '
+            f'style="{self._build_background_style(slide["background"])}">{"".join(parts)}</section>'
+        )
+
+    def generate_element_html(self, element: Dict) -> str:
+        """도형, 텍스트, 그림, 미디어 요소의 마크업"""
         pos = element['position']
-        styles = [
-            f"position: absolute",
-            f"left: {pos.get('x', 0.0):.2f}px",
-            f"top: {pos.get('y', 0.0):.2f}px",
-            f"width: {pos.get('width', 0.0):.2f}px",
-            f"height: {pos.get('height', 0.0):.2f}px",
-            f"z-index: {element.get('z_index', 1)}"
-        ]
+        styles = self._box_styles(element)
 
         transforms = []
         if pos.get('rotation'):
@@ -3357,170 +2324,176 @@ body {{
         if transforms:
             styles.append(f"transform: {' '.join(transforms)}")
 
-        pivot_x = pos.get('pivot_x')
-        pivot_y = pos.get('pivot_y')
-        if pivot_x is None:
-            pivot_x = pos.get('x', 0.0) + pos.get('width', 0.0) / 2.0
-        if pivot_y is None:
-            pivot_y = pos.get('y', 0.0) + pos.get('height', 0.0) / 2.0
-        origin_x = pivot_x - pos.get('x', 0.0)
-        origin_y = pivot_y - pos.get('y', 0.0)
-        styles.append(f"transform-origin: {origin_x:.2f}px {origin_y:.2f}px")
-
-        # Phase 2: 그림자 추가
-        if element.get('shadow'):
-            styles.append(f"box-shadow: {element['shadow']}")
-
-        # Phase 2: 반사 추가
+        outline = self._build_outline(element)
+        edge = ''
+        if not outline:
+            styles.extend(self._rectangle_fill(element['fill']))
+            edge = self._rectangle_edge(element)
+        is_visible = bool(outline or element.get('image') or element['fill']['type'] != 'none'
+                          or element['border']['width'])
+        # 채우기 없는 글상자의 그림자는 글자에 걸리므로 상자에는 그리지 않는다
+        if element.get('shadow') and is_visible:
+            styles.append(shadow_css(element['shadow'], follows_outline=bool(outline or element.get('image')),
+                                     line_width=element['border']['width']))
         if element.get('reflection'):
             styles.append(element['reflection'])
 
-        has_custom_geometry = bool(element.get('custom_geometry'))
-        is_connector = bool(element.get('connector'))
-        svg_fragment = ''
-        if is_connector:
-            styles.append("background-color: transparent")
-            svg_fragment = self._build_connector_svg(element)
-        elif has_custom_geometry:
-            styles.append("background-color: transparent")
-            shape_converter = ShapeGeometryConverter(self.ns, self.logger)
-            clipped_image = None
-            if element.get('image'):
-                clipped_image = {
-                    'href': element['image'],
-                    'crop': element.get('image_crop'),
-                    'clip_id': f"clip{element.get('z_index', 0)}"
-                }
-            svg_fragment = shape_converter._build_svg_fragment(
-                element['custom_geometry'],
-                element.get('fill', {}),
-                element.get('border', {}),
-                image=clipped_image
-            )
-        else:
-            fill = element.get('fill', {'type': 'none'})
-            if fill['type'] == 'solid':
-                styles.append(f"background-color: {fill['color']}")
-            elif fill['type'] == 'gradient' and fill.get('gradient'):
-                styles.append(f"background: {self._build_gradient_css(fill)}")
-            else:
-                styles.append("background-color: transparent")
-
-        border = element.get('border', {'width': 0})
-        # SVG 경로가 이미 윤곽을 그리므로 사각형 CSS 테두리를 중복 적용하지 않는다
-        if border['width'] > 0 and not has_custom_geometry and not is_connector:
-            # 선처럼 한쪽 치수가 테두리보다 얇은 도형은 변 하나만 그린다
-            edge = 'border'
-            if pos.get('height', 0.0) < border['width']:
-                edge = 'border-top'
-            elif pos.get('width', 0.0) < border['width']:
-                edge = 'border-left'
-            styles.append(
-                f"{edge}: {border['width']:.2f}px {border.get('style', 'solid')} {border.get('color', '#000000')}"
-            )
-
-        content = []
-
-        if svg_fragment:
-            content.append(svg_fragment)
-
-        if element.get('video'):
-            content.append(f'''<video controls style="width: 100%; height: 100%; object-fit: contain;">
-                <source src="{element['video']}" type="video/mp4">
-                Your browser does not support the video tag.
-            </video>''')
-        elif element.get('audio'):
-            content.append(f'''<audio controls style="width: 100%;">
-                <source src="{element['audio']}">
-                Your browser does not support the audio tag.
-            </audio>''')
-        elif element.get('image') and not has_custom_geometry:
-            crop = element.get('image_crop') or {}
-            if crop:
-                left = crop.get('l', 0.0)
-                top = crop.get('t', 0.0)
-                visible_width = max(0.0001, 1.0 - left - crop.get('r', 0.0))
-                visible_height = max(0.0001, 1.0 - top - crop.get('b', 0.0))
-                # srcRect은 잘라낸 영역만 도형 크기에 맞춰 늘리므로 확대 후 오프셋으로 재현
-                image_styles = [
-                    "position: absolute",
-                    f"width: {100 / visible_width:.4f}%",
-                    f"height: {100 / visible_height:.4f}%",
-                    f"left: {-left / visible_width * 100:.4f}%",
-                    f"top: {-top / visible_height * 100:.4f}%",
-                    "object-fit: fill"
-                ]
-                content.append(
-                    f'<span style="position: absolute; inset: 0; display: block; overflow: hidden">'
-                    f'<img src="{element["image"]}" style="{"; ".join(image_styles)}">'
-                    f'</span>'
-                )
-            else:
-                image_styles = ["width: 100%", "height: 100%"]
-                image_styles.append("object-fit: fill" if element.get('image_stretch') else "object-fit: contain")
-                content.append(f'<img src="{element["image"]}" style="{"; ".join(image_styles)}">')
-
-        text_props = element.get('text_props') or {}
-        wrap_text = text_props.get('wrap_text', True)
-        paragraphs_html = self._render_paragraphs(element.get('paragraphs', []), wrap_text=wrap_text)
-        if paragraphs_html:
-            anchor = element.get('text_anchor', 't')
-            padding = element.get('text_padding', {})
-            pad_top = padding.get('top', 0.0)
-            pad_right = padding.get('right', 0.0)
-            pad_bottom = padding.get('bottom', 0.0)
-            pad_left = padding.get('left', 0.0)
-
-            # 세로 정렬과 안쪽 여백만 도형마다 다르다
-            wrapper_styles = []
-            if anchor in ('ctr', 'b'):
-                wrapper_styles.append(f"justify-content: {'center' if anchor == 'ctr' else 'flex-end'}")
-            if pad_top or pad_right or pad_bottom or pad_left:
-                wrapper_styles.append(
-                    f"padding: {pad_top:.2f}px {pad_right:.2f}px {pad_bottom:.2f}px {pad_left:.2f}px"
-                )
-            text_transform = element.get('text_transform')
-            if text_transform:
-                text_width = pos.get('width', 0.0) * text_transform['width_ratio']
-                text_height = pos.get('height', 0.0) * text_transform['height_ratio']
-                wrapper_styles.extend([
-                    "position: absolute",
-                    "left: 50%",
-                    "top: 50%",
-                    f"width: {text_width:.2f}px",
-                    f"height: {text_height:.2f}px",
-                    f"transform: translate(-50%, -50%) rotate({text_transform['rotation']:.3f}deg)",
-                ])
-
-            inner_styles = []
-            if not wrap_text:
-                inner_styles.extend(["white-space: nowrap", "overflow: visible", "width: fit-content"])
-
-            inner_attr = f' style="{"; ".join(inner_styles)}"' if inner_styles else ''
-            wrapper_attr = f' style="{"; ".join(wrapper_styles)}"' if wrapper_styles else ''
-
-            inner_block = f'<div class="ppt-text-inner"{inner_attr}>{paragraphs_html}</div>'
-            content.append(f'<div class="ppt-text-block"{wrapper_attr}>{inner_block}</div>')
-
-        shape_html = f'<div class="ppt-element" data-shape-id="{element.get("shape_id", "")}" style="{"; ".join(styles)}">{"".join(content)}</div>'
+        content = outline + self._build_media(element, clipped=bool(outline)) + edge + self._build_text_block(element)
+        classes = 'ppt-element ppt-animated' if element.get('animation') else 'ppt-element'
+        markup = (f'<div class="{classes}" data-shape-id="{html.escape(element.get("shape_id") or "", quote=True)}" '
+                  f'style="{"; ".join(styles)}">{content}</div>')
         if element.get('hyperlink'):
-            shape_html = f'<a href="{element["hyperlink"]}" target="_blank" class="ppt-link">{shape_html}</a>'
+            label = element.get('alt') or ''
+            aria = f' aria-label="{html.escape(label, quote=True)}"' if label and not element.get('paragraphs') else ''
+            markup = f'<a {anchor_attributes(element["hyperlink"])} class="ppt-link"{aria}>{markup}</a>'
+        return markup
 
-        return shape_html
+    def _build_outline(self, element: Dict) -> str:
+        """연결선이나 사각형이 아닌 도형의 SVG"""
+        if element.get('connector'):
+            return self._build_connector_svg(element)
+        if not element.get('custom_geometry'):
+            return ''
+        uid = f"s{self.slide_number}-{element['z_index']}"
+        image = None
+        if element.get('image'):
+            image = {'href': file_url(element['image']), 'crop': element.get('image_crop'), 'alt': element.get('alt')}
+        return self.shape_converter.build_svg(
+            element['custom_geometry'], element['fill'], element['border'], uid, image=image)
 
-    def generate_table_html(self, table_data, slide_width, slide_height) -> str:
+    def _rectangle_fill(self, fill: Dict) -> List[str]:
+        """사각형 도형의 채우기"""
+        if fill['type'] == 'solid':
+            return [f"background-color: {fill['color']}"]
+        if fill['type'] == 'gradient' and fill.get('gradient'):
+            return [f"background: {self._build_gradient_css(fill)}"]
+        return []
+
+    @staticmethod
+    def _rectangle_edge(element: Dict) -> str:
+        """
+        사각형 도형의 테두리. 도형 가장자리에 선의 가운데가 오도록 글 뒤에 따로 그린다.
+        도형 자신의 CSS border로 그리면 선 굵기만큼 글상자가 좁아진다.
+        """
+        border, pos = element['border'], element['position']
+        line = border['width']
+        if line <= 0:
+            return ''
+        side, inset = 'border', f"{-line / 2:.2f}px"
+        # 선처럼 한쪽 치수가 테두리보다 얇은 도형은 변 하나만 그린다
+        if pos.get('height', 0.0) < line:
+            side, inset = 'border-top', f"{(pos.get('height', 0.0) - line) / 2:.2f}px 0 auto"
+        elif pos.get('width', 0.0) < line:
+            side, inset = 'border-left', f"0 auto 0 {(pos.get('width', 0.0) - line) / 2:.2f}px"
+        return (f'<span class="ppt-edge" style="inset: {inset}; {side}: {line:.2f}px '
+                f"{border.get('style', 'solid')} {border.get('color', '#000000')}\"></span>")
+
+    def _build_media(self, element: Dict, clipped: bool) -> str:
+        """그림, 비디오, 오디오. 윤곽으로 잘린 그림은 SVG 안에 이미 들어 있다."""
+        for kind in ('video', 'audio'):
+            if not element.get(kind):
+                continue
+            source = file_url(element[kind])
+            mime = MEDIA_TYPES.get(Path(element[kind]).suffix.lower(), ('', False))[0]
+            poster = f' poster="{file_url(element["image"])}"' if kind == 'video' and element.get('image') else ''
+            label = html.escape(element.get('alt') or kind.capitalize(), quote=True)
+            return (f'<{kind} controls preload="metadata"{poster} aria-label="{label}" class="ppt-{kind}">'
+                    f'<source src="{source}"{f" type={chr(34)}{mime}{chr(34)}" if mime else ""}>'
+                    f'<a href="{source}">Download the {kind}</a></{kind}>')
+        if not element.get('image') or clipped:
+            return ''
+
+        alt = html.escape(element.get('alt') or '', quote=True)
+        crop = element.get('image_crop')
+        if not crop:
+            fit = 'fill' if element.get('image_stretch') else 'contain'
+            return (f'<img src="{file_url(element["image"])}" alt="{alt}" loading="lazy" '
+                    f'style="width: 100%; height: 100%; object-fit: {fit}">')
+
+        left, top = crop.get('l', 0.0), crop.get('t', 0.0)
+        visible_width = max(0.0001, 1.0 - left - crop.get('r', 0.0))
+        visible_height = max(0.0001, 1.0 - top - crop.get('b', 0.0))
+        # srcRect은 잘라낸 영역만 도형 크기에 맞춰 늘리므로 확대 후 오프셋으로 재현
+        return (
+            '<span style="position: absolute; inset: 0; display: block; overflow: hidden">'
+            f'<img src="{file_url(element["image"])}" alt="{alt}" loading="lazy" style="position: absolute; '
+            f'width: {100 / visible_width:.4f}%; height: {100 / visible_height:.4f}%; '
+            f'left: {-left / visible_width * 100:.4f}%; top: {-top / visible_height * 100:.4f}%; object-fit: fill">'
+            '</span>')
+
+    def _has_oversized_word(self, paragraphs: List[Dict], width: float) -> bool:
+        """
+        상자보다 훨씬 긴 단어(주소 등)가 있는지 어림한다. 그런 단어만 중간에서 끊는다.
+        대체 글꼴이 조금 넓어서 넘치는 단어는 끊지 않고 살짝 넘치게 둔다.
+        """
+        for para in paragraphs:
+            room = width - para.get('margin_left', 0.0) - para.get('margin_right', 0.0)
+            word = 0.0
+            for run in para.get('runs', []):
+                size = self._pt_to_px(run.get('formatting', {}).get('font_size', 18))
+                for char in ' ' if run.get('is_break') else run.get('text', ''):
+                    # 공백, 붙임표, 한중일 글자 뒤에서는 브라우저가 줄을 바꿀 수 있다
+                    if char.isspace() or char == '-' or char >= '\u1100' and not '\u1e00' <= char <= '\u2bff':
+                        word = 0.0
+                    else:
+                        word += size * (0.68 if char.isupper() else 0.52)
+                    if word > room * 1.25:
+                        return True
+        return False
+
+    def _build_text_block(self, element: Dict) -> str:
+        """도형 안의 글. 세로 정렬과 안쪽 여백만 도형마다 다르다."""
+        wrap_text = (element.get('text_props') or {}).get('wrap_text', True)
+        paragraphs_html = self._render_paragraphs(element.get('paragraphs', []), wrap_text=wrap_text)
+        if not paragraphs_html:
+            return ''
+
+        pos = element['position']
+        anchor = element.get('text_anchor', 't')
+        padding = element.get('text_padding', {})
+        wrapper_styles = []
+        if anchor in ('ctr', 'b'):
+            wrapper_styles.append(f"justify-content: {'center' if anchor == 'ctr' else 'flex-end'}")
+        if any(padding.values()):
+            wrapper_styles.append('padding: ' + ' '.join(
+                f"{padding.get(side, 0.0):.2f}px" for side in ('top', 'right', 'bottom', 'left')))
+        # PowerPoint는 좌우로 뒤집은 도형의 글자를 뒤집지 않고, 상하 반전은 글자를 180도 돌린다
+        unflip = []
+        if pos.get('flip_h'):
+            unflip.append('scaleX(-1)')
+        if pos.get('flip_v'):
+            unflip.append('scaleX(-1)')
+        text_transform = element.get('text_transform')
+        if text_transform:
+            text_width = pos.get('width', 0.0) * text_transform['width_ratio']
+            text_height = pos.get('height', 0.0) * text_transform['height_ratio']
+            wrapper_styles.extend([
+                "position: absolute",
+                f"left: {50 + text_transform['offset_x'] * 100:.2f}%",
+                f"top: {50 + text_transform['offset_y'] * 100:.2f}%",
+                f"width: {text_width:.2f}px",
+                f"height: {text_height:.2f}px",
+                f"transform: translate(-50%, -50%) rotate({text_transform['rotation']:.3f}deg)",
+            ])
+        elif len(unflip) == 1:
+            wrapper_styles.append(f"transform: {unflip[0]}")
+
+        wrapper_attr = f' style="{"; ".join(wrapper_styles)}"' if wrapper_styles else ''
+        inner_attr = '' if wrap_text else ' style="white-space: nowrap; width: fit-content"'
+        text_width = pos.get('width', 0.0) - padding.get('left', 0.0) - padding.get('right', 0.0)
+        if wrap_text and not text_transform and self._has_oversized_word(element['paragraphs'], text_width):
+            inner_attr = ' style="overflow-wrap: break-word"'
+        return (f'<div class="ppt-text-block"{wrapper_attr}>'
+                f'<div class="ppt-text-inner"{inner_attr}>{paragraphs_html}</div></div>')
+
+    def generate_table_html(self, table_data: Dict) -> str:
         """테이블 HTML 생성"""
         pos = table_data['position']
         table_width = pos.get('width') or sum(table_data.get('col_widths', []))
-        table_height = pos.get('height', 0)
 
         table_styles = [
-            f"position: absolute",
-            f"left: {pos.get('x', 0.0):.2f}px",
-            f"top: {pos.get('y', 0.0):.2f}px",
+            *self._box_styles(table_data),
             f"width: {table_width:.2f}px",
-            f"height: {table_height:.2f}px",
-            f"z-index: {table_data.get('z_index', 1)}",
             "border-collapse: collapse",
             "table-layout: fixed"
         ]
@@ -3539,6 +2512,8 @@ body {{
 
                 if cell['fill']['type'] == 'solid':
                     cell_styles.append(f"background-color: {cell['fill']['color']}")
+                elif cell['fill']['type'] == 'gradient':
+                    cell_styles.append(f"background: {self._build_gradient_css(cell['fill'])}")
 
                 if cell['borders']:
                     for side, border in cell['borders'].items():
@@ -3568,10 +2543,10 @@ body {{
                 rowspan_attr = f' rowspan="{cell["rowspan"]}"' if cell['rowspan'] > 1 else ''
                 cells_html.append(f'<td{colspan_attr}{rowspan_attr} style="{"; ".join(cell_styles)}">{cell_html}</td>')
 
-            rows_html.append(f'<tr>{"".join(cells_html)}</tr>')
+            rows_html.append(f'<tr style="height: {row["height"]:.2f}px">{"".join(cells_html)}</tr>')
 
         return (
-            f'<table class="ppt-element ppt-table" style="{"; ".join(table_styles)}">'
+            f'<table class="ppt-element ppt-table{" ppt-animated" if table_data.get("animation") else ""}" style="{"; ".join(table_styles)}">'
             f'<colgroup>{colgroup_html}</colgroup>'
             f'{"".join(rows_html)}'
             f'</table>'
@@ -3593,28 +2568,11 @@ body {{
                    'book antiqua', 'batang', 'myeongjo', 'song', 'ming')
     MONOSPACE_HINTS = ('mono', 'courier', 'consolas', 'menlo')
 
-    def _shape_style_font_color(self, shape) -> Optional[str]:
-        """p:style / dsp:style 의 fontRef 색상 (런에 색 지정이 없을 때 적용)"""
-        font_ref = shape.find('.//p:style/a:fontRef', self.ns)
-        if font_ref is None:
-            font_ref = shape.find('.//dsp:style/a:fontRef', self.ns)
-        if font_ref is None:
-            return None
-        return self._resolve_color(font_ref, self.theme_colors)
-
     def _shape_default_typeface(self, shape) -> str:
-        """런에 폰트 지정이 없을 때 사용할 테마 폰트 결정"""
-        font_ref = shape.find('.//p:style/a:fontRef', self.ns)
-        if font_ref is None:
-            font_ref = shape.find('.//dsp:style/a:fontRef', self.ns)
-        if font_ref is not None and font_ref.get('idx') == 'major':
-            return self.theme_fonts.get('major', 'Calibri Light')
-
-        ph = shape.find('.//p:nvSpPr/p:nvPr/p:ph', self.ns)
-        if ph is not None and ph.get('type') in {'title', 'ctrTitle'}:
-            return self.theme_fonts.get('major', 'Calibri Light')
-
-        return self.theme_fonts.get('minor', 'Calibri')
+        """어느 층도 글꼴을 정하지 않았을 때 쓰는 테마 글꼴"""
+        ph = placeholder_of(shape)
+        kind = 'major' if ph is not None and base_type(ph.get('type')) == 'title' else 'minor'
+        return self.theme_fonts.get(kind) or 'Calibri'
 
     def _resolve_percent_spacing(self, paragraph_info: Dict, runs: List[Dict]) -> None:
         """spcPct 값을 문단 최대 글자 크기 기준 픽셀로 변환"""
@@ -3636,7 +2594,7 @@ body {{
         if paragraph_info.get('space_after_pct') is not None:
             paragraph_info['space_after'] = base_px * paragraph_info['space_after_pct']
 
-    def _end_para_font_size(self, para_elem) -> float:
+    def _end_para_font_size(self, para_elem, inherited: float = 18.0) -> float:
         """빈 문단의 줄 높이를 결정하는 endParaRPr 글자 크기 (pt)"""
         end_rpr = para_elem.find('a:endParaRPr', self.ns)
         if end_rpr is not None and end_rpr.get('sz'):
@@ -3644,23 +2602,15 @@ body {{
                 return int(end_rpr.get('sz')) / 100
             except ValueError:
                 pass
-        return 18.0
+        return inherited
 
     def _blip_embed_id(self, blip) -> Optional[str]:
-        """blip의 관계 ID (래스터가 없는 아이콘은 svgBlip 확장을 사용)"""
+        """blip의 관계 ID. SVG 원본이 있으면 대체용 래스터보다 먼저 쓴다."""
         if blip is None:
             return None
-
-        embed = blip.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed')
-        if embed:
-            return embed
-
-        svg_blip = blip.find(
-            './/{http://schemas.microsoft.com/office/drawing/2016/SVG/main}svgBlip')
-        if svg_blip is not None:
-            return svg_blip.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed')
-
-        return None
+        svg_blip = blip.find('.//{http://schemas.microsoft.com/office/drawing/2016/SVG/main}svgBlip')
+        svg_id = svg_blip.get(f'{REL_NS}embed') if svg_blip is not None else None
+        return svg_id or blip.get(f'{REL_NS}embed')
 
     def _extract_source_crop(self, blip_fill) -> Dict[str, float]:
         """a:srcRect의 크롭 비율 추출 (1/100000 단위 → 0~1 비율)"""
@@ -3682,36 +2632,38 @@ body {{
         return crop
 
     @classmethod
-    def _build_font_stack(cls, font_family: Optional[str]) -> str:
+    def _build_font_stack(cls, font_family: Optional[str], east_asian: Optional[str] = None) -> str:
         """폰트 이름을 CSS 폴백 스택으로 변환"""
-        name = (font_family or 'Arial').strip()
-        if not name:
-            name = 'Arial'
-
+        name = (font_family or 'Arial').strip() or 'Arial'
         lowered = name.lower()
         if any(hint in lowered for hint in cls.MONOSPACE_HINTS):
             generic = ['Courier New', 'monospace']
-        elif any(hint in lowered for hint in cls.SERIF_HINTS):
+        elif any(hint in lowered for hint in cls.SERIF_HINTS) and 'sans' not in lowered:
             generic = ['Georgia', 'Times New Roman', 'serif']
         else:
             generic = ['Segoe UI', 'Helvetica Neue', 'Arial', 'sans-serif']
 
         stack: List[str] = []
-        for candidate in [name] + cls.FONT_ALIASES.get(lowered, []) + generic:
-            if candidate.lower() not in {existing.lower() for existing in stack}:
+        for candidate in [name, east_asian] + cls.FONT_ALIASES.get(lowered, []) + generic:
+            if candidate and candidate.lower() not in {existing.lower() for existing in stack}:
                 stack.append(candidate)
 
         return ', '.join(
             family if family in ('serif', 'sans-serif', 'monospace')
-            else f"'{family}'"
+            else css_family_name(family)
             for family in stack
         )
 
-    def _font_stack(self, font_family: Optional[str]) -> str:
+    def _font_stack(self, font_family: Optional[str], east_asian: Optional[str] = None) -> str:
         """폴백 스택은 변환기가 만든 것이므로 변수로 한 번만 정의한다"""
-        name = (font_family or 'Arial').strip() or 'Arial'
-        slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-') or 'font'
-        self.font_stacks.setdefault(slug, self._build_font_stack(name))
+        stack = self._build_font_stack(font_family, east_asian)
+        for slug, existing in self.font_stacks.items():
+            if existing == stack:
+                return f"var(--font-{slug})"
+        slug = re.sub(r'[^a-z0-9]+', '-', (font_family or 'Arial').lower()).strip('-') or 'font'
+        if slug in self.font_stacks:
+            slug = f"{slug}-{len(self.font_stacks)}"
+        self.font_stacks[slug] = stack
         return f"var(--font-{slug})"
 
     @staticmethod
@@ -3725,36 +2677,43 @@ body {{
                 .replace("'", '&#39;'))
 
 
-def main():
+def _dpi(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise ValueError
+    return number
+
+
+def main() -> int:
     """CLI 진입점"""
-    if len(sys.argv) < 2:
-        print("Usage: python convert_pptx_to_html_v2.py <input.pptx> [output_directory] [dpi]")
-        print("\nExample:")
-        print("  python convert_pptx_to_html_v2.py presentation.pptx ./output 150")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description='Convert a PowerPoint .pptx deck to HTML.')
+    parser.add_argument('input', type=Path, help='the .pptx file')
+    parser.add_argument('output_directory', type=Path, nargs='?', help='where to write (default: next to the deck)')
+    parser.add_argument('dpi', type=_dpi, nargs='?', default=150,
+                        help='accepted for older scripts; pictures always keep their original resolution')
+    parser.add_argument('--single-file', action='store_true',
+                        help='also write <name>.single.html with everything embedded, ready to email')
+    parser.add_argument('--skip-hidden', action='store_true', help='leave out slides hidden in PowerPoint')
+    args = parser.parse_args()
 
-    pptx_path = sys.argv[1]
-    output_dir = sys.argv[2] if len(sys.argv) > 2 else None
-    dpi = int(sys.argv[3]) if len(sys.argv) > 3 else 150
+    try:
+        check_presentation(args.input)
+    except InputError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
-    if not Path(pptx_path).exists():
-        print(f"Error: File '{pptx_path}' not found")
-        sys.exit(1)
-
-    # 로그 파일 설정
-    log_file = Path(output_dir) / "conversion.log" if output_dir else None
-
-    converter = EnhancedPPTXToHTMLV2(pptx_path, output_dir, dpi, log_file)
+    log_file = args.output_directory / "conversion.log" if args.output_directory else None
+    converter = EnhancedPPTXToHTMLV2(args.input, args.output_directory, args.dpi, log_file, args.skip_hidden)
     result = converter.convert()
+    if result is None:
+        print("\n❌ Conversion failed. The messages above say why.", file=sys.stderr)
+        return 1
 
-    if result:
-        print(f"\n✅ HTML presentation created successfully!")
-        print(f"📂 Output: {result}")
-        sys.exit(0)
-    else:
-        print(f"\n❌ Conversion failed. Check logs for details.")
-        sys.exit(1)
+    print(f"📂 Output: {result}")
+    if args.single_file:
+        print(f"📄 Single file: {write_single_file(result)}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

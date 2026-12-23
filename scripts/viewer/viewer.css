@@ -1,0 +1,244 @@
+/* ---------- 뷰어 ---------- */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+    --viewer-bg: #0a0a0c;
+    --viewer-bar: #121217;
+    --viewer-line: rgba(255, 255, 255, 0.12);
+    --viewer-text: #f2f0ed;
+    --viewer-muted: #a7a29b;
+    --viewer-accent: #ff6a3c;
+    --bar-height: 56px;
+}
+
+body {
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    background: var(--viewer-bg);
+    color: #111;
+    font-family: Arial, sans-serif;
+}
+
+#presentation { flex: 1 1 auto; min-height: 0; }
+
+.stage-wrapper { position: relative; width: 100%; height: 100%; overflow: hidden; touch-action: pan-y pinch-zoom; }
+
+.slide-stage {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: var(--slide-width);
+    height: var(--slide-height);
+    transform: translate(-50%, -50%) scale(var(--stage-scale, 1));
+}
+
+.slide {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: var(--slide-width);
+    height: var(--slide-height);
+    overflow: hidden;
+    display: none;
+}
+
+.slide.active { display: block; }
+
+.controls {
+    position: relative;
+    flex: 0 0 var(--bar-height);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    padding: 0 12px 0 20px;
+    background: var(--viewer-bar);
+    color: var(--viewer-text);
+    font: 500 14px/1 system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+.progress-bar { position: absolute; inset: 0 0 auto; height: 2px; background: var(--viewer-line); }
+.progress-bar span { display: block; height: 100%; width: 0; background: var(--viewer-accent); transition: width 0.25s ease; }
+
+.deck-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; color: var(--viewer-muted); }
+.pager, .tools { display: flex; align-items: center; gap: 4px; }
+.tools { justify-content: flex-end; }
+#counter { min-width: 72px; text-align: center; font-variant-numeric: tabular-nums; }
+
+.controls button {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+
+.controls button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
+.controls button:disabled { opacity: 0.35; cursor: default; }
+.controls button[aria-pressed="true"] { color: var(--viewer-accent); }
+.controls svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+:is(.controls button, .slide-pick, .slide a):focus-visible, .ppt-link:focus-visible > * { outline: 3px solid var(--viewer-accent); outline-offset: -3px; }
+
+/* 전체 화면에서는 움직임이 멈추면 도구 막대를 숨긴다 */
+:fullscreen .controls { position: fixed; inset: auto 0 0; height: var(--bar-height); transition: transform 0.2s ease; }
+:fullscreen.idle .controls:not(:focus-within) { transform: translateY(100%); }
+:fullscreen.idle { cursor: none; }
+
+@media (max-width: 560px) {
+    .controls { grid-template-columns: auto 1fr; padding-left: 8px; }
+    .deck-title { display: none; }
+}
+
+/* ---------- 모든 슬라이드 보기 ---------- */
+.slide-pick { display: none; }
+
+.show-all .stage-wrapper { overflow: auto; touch-action: auto; }
+
+.show-all .slide-stage {
+    position: static;
+    transform: none;
+    width: 100%;
+    height: auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, calc(var(--slide-width) * var(--thumb-scale)));
+    justify-content: center;
+    gap: 16px;
+    padding: 20px 16px 28px;
+}
+
+.show-all .slide { display: block; position: relative; zoom: var(--thumb-scale); }
+
+.show-all .slide-pick {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 2147483647;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+}
+
+.show-all .slide-pick:hover { box-shadow: inset 0 0 0 calc(2px / var(--thumb-scale)) rgba(255, 106, 60, 0.7); }
+.show-all .slide-pick:focus-visible { outline-width: calc(3px / var(--thumb-scale)); outline-offset: calc(-3px / var(--thumb-scale)); }
+.show-all .active .slide-pick { box-shadow: inset 0 0 0 calc(3px / var(--thumb-scale)) var(--viewer-accent); }
+
+.slide-pick span {
+    position: absolute;
+    left: calc(8px / var(--thumb-scale));
+    bottom: calc(8px / var(--thumb-scale));
+    padding: calc(4px / var(--thumb-scale)) calc(8px / var(--thumb-scale));
+    border-radius: calc(5px / var(--thumb-scale));
+    background: #121217;
+    color: #f2f0ed;
+    font: 600 calc(12px / var(--thumb-scale)) / 1 system-ui, sans-serif;
+}
+
+/* ---------- 슬라이드 요소 ---------- */
+.ppt-element { position: absolute; overflow: visible; }
+
+.ppt-shape { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.ppt-shape path { vector-effect: non-scaling-stroke; }
+
+/* 사각형의 테두리: 글상자의 크기를 바꾸지 않도록 따로 겹쳐 그린다 */
+.ppt-edge { position: absolute; pointer-events: none; }
+.ppt-text-block { position: relative; display: flex; flex-direction: column; height: 100%; }
+.ppt-text-inner { width: 100%; flex: 0 0 auto; }
+.ppt-element > img { position: absolute; inset: 0; display: block; overflow: hidden; }
+.ppt-link { text-decoration: none; color: inherit; }
+.ppt-table td { white-space: pre-wrap; }
+.ppt-bullet { display: inline-block; }
+.ppt-video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.ppt-audio { width: max(100%, 260px); }
+.ppt-outline { padding: 8px 8px 8px 28px; overflow: auto; font-size: 16pt; line-height: 1.5; }
+
+.chart-panel { container-type: inline-size; width: 100%; height: 100%; overflow: auto; background: #fff; color: #111; }
+.chart-data { width: 100%; border-collapse: collapse; font-size: 16px; font-variant-numeric: tabular-nums; }
+/* 표가 넓어 옆으로 밀려도 제목과 축 제목은 보이는 폭 안에서 줄을 바꾼다 */
+.chart-data caption { box-sizing: border-box; width: 100%; max-width: 100cqw; font-weight: 700; padding: 8px 10px; text-align: left; }
+.chart-data caption span { display: block; }
+.chart-data caption span + span { margin-top: 2px; font-size: 14px; font-weight: 400; }
+.chart-data thead th { position: sticky; top: 0; background: #fff; }
+
+/* 차트를 가리키거나, 누르거나, Tab으로 가면 보인다. 글자 크기는 화면에서 늘 같다 */
+.chart-data-button {
+    position: absolute;
+    top: 0;
+    right: 0;
+    z-index: 1;
+    padding: calc(8px / var(--stage-scale, 1)) calc(12px / var(--stage-scale, 1));
+    border: calc(1px / var(--stage-scale, 1)) solid rgba(255, 255, 255, 0.4);
+    border-radius: calc(6px / var(--stage-scale, 1));
+    background: var(--viewer-bar);
+    color: var(--viewer-text);
+    font: 600 calc(13px / var(--stage-scale, 1)) / 1.2 system-ui, sans-serif;
+    white-space: nowrap;
+    cursor: pointer;
+    opacity: 0;
+}
+.chart-element:hover .chart-data-button, .chart-data-button:focus-visible, .chart-panel + .chart-data-button { opacity: 1; }
+/* 오른쪽 위에 있는 View data 단추를 피해 글자가 흐른다 */
+.chart-element > .chart-panel caption::before { content: ''; float: right; width: calc(104px / var(--stage-scale, 1)); height: calc(34px / var(--stage-scale, 1) - 8px); }
+.chart-data-button:focus-visible { outline: calc(3px / var(--stage-scale, 1)) solid var(--viewer-accent); }
+
+.chart-dialog {
+    margin: auto;
+    width: min(720px, calc(100vw - 24px));
+    max-height: calc(100dvh - 24px);
+    border: 0;
+    border-radius: 10px;
+    background: #fff;
+    color: #111;
+}
+.chart-dialog[open] { display: flex; flex-direction: column; }
+.chart-dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+.chart-dialog .chart-panel { flex: 0 1 auto; min-height: 0; height: auto; padding: 8px; }
+.chart-dialog form { flex: none; padding: 10px 16px; border-top: 1px solid rgba(128, 128, 128, 0.4); text-align: right; }
+.chart-dialog button { min-width: 88px; min-height: 44px; border: 0; border-radius: 8px; background: var(--viewer-bar); color: var(--viewer-text); font: 600 15px/1 system-ui, sans-serif; cursor: pointer; }
+.chart-dialog :is(button, .chart-panel):focus-visible { outline: 3px solid var(--viewer-accent); outline-offset: -3px; }
+.chart-data :is(th, td) { padding: 6px 10px; border-bottom: 1px solid rgba(128, 128, 128, 0.4); text-align: left; }
+
+/* ---------- 나타내기 효과 ---------- */
+/* translate/scale/rotate 속성은 도형의 회전(transform)을 덮어쓰지 않는다 */
+.slide.active .ppt-animated { animation: var(--anim-name) var(--anim-duration) ease-out var(--anim-delay) backwards; }
+.show-all .slide .ppt-animated { animation: none; }
+
+@keyframes ppt-appear { from { opacity: 0; } }
+@keyframes ppt-fade { from { opacity: 0; } }
+@keyframes ppt-fly { from { translate: calc(var(--anim-x) * var(--slide-width)) calc(var(--anim-y) * var(--slide-height)); } }
+@keyframes ppt-rise { from { opacity: 0; translate: 0 60px; } }
+@keyframes ppt-descend { from { opacity: 0; translate: 0 -60px; } }
+@keyframes ppt-zoom { from { opacity: 0; scale: 0.2; } }
+@keyframes ppt-spin { from { opacity: 0; scale: 0.4; rotate: -90deg; } }
+@keyframes ppt-wipe { from { clip-path: inset(var(--anim-clip)); } to { clip-path: inset(0); } }
+@keyframes ppt-split { from { clip-path: inset(0 50%); } to { clip-path: inset(0); } }
+@keyframes ppt-bounce {
+    0% { opacity: 0; translate: 0 -120px; }
+    55% { opacity: 1; translate: 0 0; }
+    75% { translate: 0 -30px; }
+    100% { translate: 0 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .slide.active .ppt-animated { animation: none; }
+    .progress-bar span, :fullscreen .controls { transition: none; }
+}
+
+/* ---------- 인쇄와 PDF 저장: 한 쪽에 한 장 ---------- */
+@media print {
+    body { display: block; height: auto; overflow: visible; background: none; }
+    .controls, .slide-pick, .chart-data-button, .chart-dialog { display: none !important; }
+    .stage-wrapper, #presentation { height: auto; overflow: visible; }
+    .slide-stage { position: static; display: block; transform: none; height: auto; padding: 0; }
+    .slide { display: block !important; position: relative; zoom: 1 !important; break-after: page; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    .slide.active .ppt-animated { animation: none; }
+}
