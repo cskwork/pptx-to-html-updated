@@ -12,6 +12,8 @@ from typing import Callable, Dict, List, Optional
 from xml.etree import ElementTree as ET
 import zipfile
 
+from messages import translate
+from number_format import PERCENT, UnsupportedFormat, parse_number_format, show_number
 from package_paths import resolve_target
 
 ACCENTS = ('accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6')
@@ -51,6 +53,8 @@ class ChartExtractor:
         'radarChart': 'radar',
         'bubbleChart': 'bubble'
     }
+    # 그리지는 못하지만 숫자를 표로 보여 주는 차트
+    TABLE_CHARTS = {'stockChart': 'stock', 'surfaceChart': 'surface', 'surface3DChart': 'surface', 'ofPieChart': 'pie-of-pie'}
 
     def __init__(self, zip_ref: zipfile.ZipFile, logger, resolve_color: Callable[[ET.Element], Optional[str]],
                  theme_color: Callable[[str], str]):
@@ -77,15 +81,18 @@ class ChartExtractor:
         try:
             chart_path = self._resolve_chart_path(slide_rels_path, chart_ref.get(self.REL_ID))
             if not chart_path:
-                self.logger.warning('Chart skipped: its data part could not be found')
+                self.logger.warning('A chart was left out because its data could not be found. '
+                                    'Open the deck in PowerPoint, save it again and convert it once more.')
                 return None
             config = self.build_config(ET.fromstring(self.zip_ref.read(chart_path)))
         except Exception as exc:
-            self.logger.error('Failed to extract chart', exception=exc)
+            self.logger.error('A chart was left out because it could not be read. '
+                              'Paste it into the slide as a picture to keep it.', exception=exc)
             return None
 
         if config is None:
-            self.logger.warning(f'Chart skipped: no supported chart type or data in {chart_path}')
+            self.logger.warning('A chart was left out because it has no data that can be read. '
+                                'Paste it into the slide as a picture to keep it.')
             return None
         self.logger.increment_chart()
         return config
@@ -104,11 +111,12 @@ class ChartExtractor:
         if plot_area is None:
             return None
 
-        groups = [group for group in plot_area if self._local(group) in self.CHART_TYPES and group.find('c:ser', self.NS) is not None]
+        groups = [group for group in plot_area if group.find('c:ser', self.NS) is not None]
+        undrawable = next((self._local(group) for group in groups if self._local(group) not in self.CHART_TYPES), None)
+        if undrawable:
+            return self._table_config(chart_space, plot_area, groups, self.TABLE_CHARTS.get(undrawable, 'unknown'))
         if not groups:
             return None
-        if any(group not in groups and group.find('c:ser/c:val', self.NS) is not None for group in plot_area):
-            self.logger.warning('Part of a combined chart is left out: its chart type is not supported')
         main = self._main_group(plot_area, groups)
         main_type = self.CHART_TYPES[self._local(main)]
         placed = [self._own_axes(plot_area, group, main, groups) for group in groups]
@@ -120,7 +128,7 @@ class ChartExtractor:
         outer_labels = self._outer_categories(named) if named is not None else []
 
         datasets: List[Dict] = []
-        notes: List[str] = []
+        notes: List[List] = []  # 표 위에 적을 [이름, 값, 내용]
         any_stacked = any(self._is_stacked(group) for group in groups)
         for number, (group, own_axes) in enumerate(zip(groups, placed)):
             chart_type = self.CHART_TYPES[self._local(group)]
@@ -137,6 +145,9 @@ class ChartExtractor:
                     dataset['stack'] = f'group{number}'
                 value_labels = self._value_labels(series, group)
                 if value_labels:
+                    if self._child(self._axes(plot_area, group)[1], 'c:dispUnits') is not None:
+                        # 줄인 숫자에 맞춘 형식(예: #,##0"만")을 줄이지 않은 숫자에 붙이면 값이 달라진다
+                        value_labels.pop('format', None)
                     dataset['valueLabels'] = value_labels
                 group_datasets.append(dataset)
             if self._value(group, 'c:grouping') == 'percentStacked':
@@ -168,7 +179,9 @@ class ChartExtractor:
             self.logger.warning('A chart combines its axes in a way that cannot be drawn reliably, so it is shown as a table')
             config['tableOnly'] = True
             notes = self._all_axis_titles(plot_area, groups) + notes
-        elif main_type not in ROUND_CHARTS | {'radar'}:
+        elif main_type == 'radar':
+            self._format_ticks(options['scales']['r'], self._axes(plot_area, main)[1], main, False)
+        elif main_type not in ROUND_CHARTS:
             options['scales'] = self._scales(plot_area, groups, main, placed, horizontal, datasets, len(labels),
                                              options['plugins']['legend']['labels'])
             if plot_area.find('*/c:scaling/c:logBase', self.NS) is not None:
@@ -177,10 +190,73 @@ class ChartExtractor:
             data['notes'] = notes
         return config
 
+    def _table_config(self, chart_space: ET.Element, plot_area: ET.Element, groups: List[ET.Element], kind: str) -> Optional[Dict]:
+        """그릴 수 없는 종류가 든 차트. 숫자를 잃지 않게 모든 시리즈를 표로 보여 준다."""
+        datasets: List[Dict] = []
+        labels: List[str] = []
+        for group in groups:
+            for series in group.findall('c:ser', self.NS):
+                source = series.find('c:val', self.NS)
+                numbers = self._numbers(source if source is not None else series.find('c:yVal', self.NS))
+                if any(number is not None for number in numbers):
+                    datasets.append({'type': 'line', 'label': self._series_name(series, len(datasets)), 'data': numbers,
+                                     **self._source_formats(series)})
+                    labels = labels or self._categories(series)
+        if not datasets:
+            return None
+        self.logger.warning('A {kind} chart cannot be drawn, so its numbers are shown as a table. '
+                            'To keep its look, paste the chart as a picture in PowerPoint.', kind=kind)
+        labels += [str(i + 1) for i in range(len(labels), max(len(d['data']) for d in datasets))]
+        data = {'labels': labels, 'datasets': datasets, 'kind': kind, 'notes': self._all_axis_titles(plot_area, groups)}
+        return {'type': 'line', 'data': data, 'options': self._options(chart_space, groups[0], 'line', datasets, False), 'tableOnly': True}
+
+    # === 숫자의 표시 형식 ===
+
+    def _format(self, code: Optional[str]) -> Optional[List[Dict]]:
+        """표시 형식을 읽는다. 옮길 수 없으면 알리고 형식 없이 쓴다."""
+        try:
+            return parse_number_format(code)
+        except UnsupportedFormat:
+            self.logger.warning('A chart uses the number format {code}, which cannot be reproduced. '
+                                'Its numbers are shown without that format.', code=code)
+            return None
+
+    def _source_formats(self, series: ET.Element) -> Dict:
+        """원본 셀의 표시 형식. 점마다 다르면 pointFormats에 따로 적는다."""
+        found: Dict = {}
+        for tag, key in (('c:val', 'format'), ('c:yVal', 'format'), ('c:xVal', 'xFormat'), ('c:bubbleSize', 'sizeFormat')):
+            source = series.find(tag, self.NS)
+            if source is None:
+                continue
+            sections = self._format(source.findtext('.//c:formatCode', None, self.NS))
+            if sections:
+                found[key] = sections
+            points = {pt.get('idx'): self._format(pt.get('formatCode')) or [] for pt in source.iter(f"{{{self.NS['c']}}}pt")
+                      if key == 'format' and pt.get('formatCode')}
+            if points:
+                found['pointFormats'] = points
+        return found
+
+    def _format_ticks(self, scale: Dict, axis: Optional[ET.Element], group: ET.Element, percent: bool, tag: str = 'c:val') -> None:
+        """축 눈금의 표시 형식. 원본을 따르는 축은 첫 시리즈의 셀 형식을 쓴다."""
+        number_format = self._child(axis, 'c:numFmt')
+        code = number_format.get('formatCode') if number_format is not None else None
+        if number_format is None or self._linked(number_format):
+            code = group.findtext(f'c:ser/{tag}//c:formatCode', None, self.NS) or code
+        sections = self._format(code)
+        if self._child(axis, 'c:dispUnits') is not None:
+            self.logger.warning('A chart axis shows its numbers in larger units (such as thousands) in PowerPoint. '
+                                'Here the numbers are written out in full.')
+            sections = None
+        if percent and '%' not in (code or ''):
+            sections = PERCENT
+        if sections:
+            scale['ticks']['numberFormat'] = sections
+
     def _dataset(self, series: ET.Element, group: ET.Element, chart_type: str, position: int) -> Dict:
         """시리즈 하나를 Chart.js 데이터셋으로 변환"""
         color = self._series_color(series, chart_type) or self._accent(self._series_index(series, position))
-        dataset: Dict = {'type': chart_type, 'label': self._series_name(series, position)}
+        dataset: Dict = {'type': chart_type, 'label': self._series_name(series, position), **self._source_formats(series)}
         if chart_type == 'line' or chart_type == 'scatter':
             dataset['order'] = -1  # 콤보 차트에서 선은 막대 위에 그린다
 
@@ -238,7 +314,17 @@ class ChartExtractor:
         if re.search(r'[dy]|mmm', symbols):
             code = 'yyyy-mm-dd' if re.search(r'[hs]', symbols) else code
             texts = [self._date_label(t, code) if t else t for t in texts]
+        elif code:
+            sections = self._format(code)
+            texts = [self._formatted(t, sections) if t and sections else t for t in texts]
         return [t or '' for t in texts]
+
+    @staticmethod
+    def _formatted(raw: str, sections: List[Dict]) -> str:
+        try:
+            return show_number(float(raw), sections, exact=False)
+        except ValueError:
+            return raw
 
     def _outer_categories(self, series: ET.Element) -> List[str]:
         """여러 단계 항목의 바깥 단계(예: 분기 위의 연도). 그림에는 없고 표에만 쓴다."""
@@ -424,9 +510,8 @@ class ChartExtractor:
             labels = group.find('c:dLbls', self.NS)
         if labels is None:
             return None
-        source_format = series.findtext('c:val//c:formatCode', '', self.NS)
-        result = self._label_content(labels, source_format)
-        points = {str(int(self._number_value(point, 'c:idx', -1))): self._label_content(point, source_format)
+        result = self._label_content(labels)
+        points = {str(int(self._number_value(point, 'c:idx', -1))): self._label_content(point)
                   for point in labels.findall('c:dLbl', self.NS)}
         if points:
             result['points'] = points
@@ -435,14 +520,16 @@ class ChartExtractor:
             result.setdefault('position', 'inEnd')
         return result if result['parts'] or any(p.get('text') or p['parts'] for p in points.values()) else None
 
-    def _label_content(self, labels: ET.Element, source_format: str) -> Dict:
+    def _label_content(self, labels: ET.Element) -> Dict:
         """레이블 묶음(c:dLbls)이나 점 하나의 레이블(c:dLbl)에 보일 내용"""
         if self._flag(labels, 'c:delete'):
             return {'parts': []}
         result: Dict = {'parts': [part for flag, part in LABEL_PARTS if self._flag(labels, flag)]}
-        code = labels.find('c:numFmt', self.NS)
-        if '%' in (code.get('formatCode', '') if code is not None else source_format):
-            result['percent'] = True
+        number_format = labels.find('c:numFmt', self.NS)
+        if number_format is not None and not self._linked(number_format):
+            code = number_format.get('formatCode')
+            # 값과 비율을 함께 쓰는 레이블에서 %는 비율의 형식이다
+            result['shareFormat' if 'share' in result['parts'] and '%' in (code or '') else 'format'] = self._format(code) or []
         separator = labels.findtext('c:separator', None, self.NS)
         if separator:
             result['separator'] = separator
@@ -561,20 +648,20 @@ class ChartExtractor:
                 return True  # 비율과 숫자는 한 눈금에 놓을 수 없다
         return False
 
-    def _all_axis_titles(self, plot_area: ET.Element, groups: List[ET.Element]) -> List[str]:
+    def _all_axis_titles(self, plot_area: ET.Element, groups: List[ET.Element]) -> List[List]:
         """그리지 않는 차트의 축 제목. 놓인 자리가 없으므로 어느 시리즈의 축인지만 적는다."""
         lines = []
         for axis in plot_area:
             text = self._title_text(self._child(axis, 'c:title')) if self._local(axis) in ('catAx', 'dateAx', 'valAx') else ''
             owners = [self._owners(group) for group in groups if axis in self._axes(plot_area, group)]
             if text and owners:
-                lines.append(f"Axis of {', '.join(owners)}: {text}")
+                lines.append(['Axis of {names}', {'names': ', '.join(owners)}, text])
         return lines
 
     def _owners(self, group: ET.Element) -> str:
         return ', '.join(self._series_name(series, i) for i, series in enumerate(group.findall('c:ser', self.NS)))
 
-    def _second_category_note(self, plot_area: ET.Element, group: ET.Element, main: ET.Element, labels: List[str]) -> List[str]:
+    def _second_category_note(self, plot_area: ET.Element, group: ET.Element, main: ET.Element, labels: List[str]) -> List[List]:
         """두 번째 항목 축은 그리지 않는다. 덱에 보이는 제목과, 주 축과 다른 이름을 표 위에 적을 한 줄로 돌려준다."""
         category, _ = self._axes(plot_area, group)
         if self._is_points(group) or category is None or category is self._axes(plot_area, main)[0]:
@@ -585,7 +672,7 @@ class ChartExtractor:
         if not any(parts):
             return []
         self.logger.warning('A chart has a second category axis. It is not drawn; View data lists its title and names')
-        return [f"Second category axis ({self._owners(group)}): {': '.join(filter(None, parts))}"]
+        return [['Second category axis', {'owners': self._owners(group)}, ': '.join(filter(None, parts))]]
 
     def _scales(self, plot_area: ET.Element, groups: List[ET.Element], main: ET.Element, placed: List[Dict], horizontal: bool,
                 datasets: List[Dict], count: int, text: Dict) -> Dict:
@@ -594,6 +681,7 @@ class ChartExtractor:
         category_axis, value_axis = self._axes(plot_area, main)
         if self._is_points(main):
             category = self._number_scale(category_axis, font, text_color)
+            self._format_ticks(category, category_axis, main, False, 'c:xVal')
         else:
             category = self._axis_scale(category_axis, font, text_color)
             # Chart.js는 첫 항목을 위에, PowerPoint의 가로 막대는 아래에 둔다
@@ -615,6 +703,8 @@ class ChartExtractor:
             for key, axis in own.items():
                 if key[0] == 'x' and self._is_points(group):
                     scale = self._number_scale(axis, font, text_color)
+                    if axis is not None:
+                        self._format_ticks(scale, axis, group, False, 'c:xVal')
                     if axis is None:
                         edge = 0.5 if category['offset'] else 0
                         scale.update(display=False, min=1 - edge, max=count + edge, reverse=category['reverse'])
@@ -662,12 +752,7 @@ class ChartExtractor:
         filled = any(d['type'] == 'bar' or d.get('fill') for d in datasets)
         scale['beginAtZero'] = filled or not numbers or max(numbers) - min(numbers) > max(numbers) / 6
         scale['stacked'] = any(map(self._is_stacked, groups))
-        number_format = self._child(axis, 'c:numFmt')
-        code = number_format.get('formatCode', '') if number_format is not None else ''
-        if number_format is None or self._linked(number_format):
-            code = groups[0].findtext('c:ser/c:val//c:formatCode', None, self.NS) or code
-        if percent or '%' in code:
-            scale['ticks']['format'] = {'style': 'percent'}
+        self._format_ticks(scale, axis, groups[0], percent, 'c:yVal' if self._is_points(groups[0]) else 'c:val')
         if percent and all('values' in d for d in datasets):
             scale['max'] = 1
         return scale
@@ -714,16 +799,16 @@ def _in_deck_order(config: Dict) -> List[Dict]:
     return datasets[::-1] if config['options']['plugins']['legend'].get('reverse') else datasets
 
 
-def chart_name(config: Dict) -> str:
+def chart_name(config: Dict, language: str = 'en') -> str:
     """차트의 제목. 제목이 없으면 차트의 종류를 쓴다."""
     kinds = {'area' if d['type'] == 'line' and d.get('fill') else d['type'] for d in config['data']['datasets']}
-    kind = kinds.pop() if len(kinds) == 1 else 'combined'
+    kind = config['data'].get('kind') or (kinds.pop() if len(kinds) == 1 else 'combined')
     if kind == 'bar' and config['options'].get('indexAxis') != 'y':
         kind = 'column'
-    return config['options']['plugins']['title']['text'] or f'{kind.capitalize()} chart'
+    return config['options']['plugins']['title']['text'] or translate(f'{kind.capitalize()} chart', language)
 
 
-def axis_titles(config: Dict) -> List[str]:
+def axis_titles(config: Dict, language: str = 'en') -> List[str]:
     """
     모든 축 제목의 전체 글자. 단위가 적힌 곳이라, 그림에서 …으로 줄어도 표에서는 다 읽혀야 한다.
     같은 방향의 축이 둘이면 어느 시리즈의 축인지도 적는다.
@@ -731,25 +816,49 @@ def axis_titles(config: Dict) -> List[str]:
     scales = config['options'].get('scales', {})
     points = config['type'] in POINT_CHARTS
     lines = []
-    for key, name, sides in (('x', 'X axis' if points else 'Horizontal axis', ('Bottom', 'Top')),
-                             ('y', 'Y axis' if points else 'Vertical axis', ('Left', 'Right'))):
+    for key, name, sides in (('x', 'X axis' if points else 'Horizontal axis', ('Bottom axis', 'Top axis')),
+                             ('y', 'Y axis' if points else 'Vertical axis', ('Left axis', 'Right axis'))):
         for axis, side in zip((key, f'{key}1'), sides):
             text = scales.get(axis, {}).get('title', {}).get('text')
+            heading = translate(name, language)
             if f'{key}1' in scales:
                 owned = [d['label'] for d in _in_deck_order(config) if d.get(f'{key}AxisID', key) == axis]
-                name = f"{side} axis ({', '.join(owned)})"
+                heading = f"{translate(side, language)} ({', '.join(owned)})"
             if text:
-                lines.append(f'{name}: {text}')
-    return lines + config['data'].get('notes', [])
+                lines.append(f'{heading}: {text}')
+    for name, values, text in config['data'].get('notes', []):
+        owners = f" ({values['owners']})" if 'owners' in values else ''
+        lines.append(f'{translate(name, language, **values)}{owners}: {text}')
+    return lines
 
 
-def chart_table(config: Dict) -> Dict[str, List]:
+def _with_format(config: Dict, dataset: Dict, index: int, value: Optional[float]) -> object:
+    """표에 적을 값. 형식이 있으면 통화 기호, 단위, %를 붙이고 소수는 줄이지 않는다. 형식이 없으면 숫자 그대로다."""
+    if value is None:
+        return None
+    labels = dataset.get('valueLabels', {})
+    axis = 'xAxisID' if config['options'].get('indexAxis') == 'y' and dataset['type'] not in POINT_CHARTS else 'yAxisID'
+    scale = config['options'].get('scales', {}).get(dataset.get(axis, axis[0]), {})
+    sections = (dataset.get('pointFormats', {}).get(str(index), dataset.get('format')) or labels.get('format')
+                or ('values' not in dataset and scale.get('ticks', {}).get('numberFormat')))
+    return show_number(value, sections) if sections else value
+
+
+def chart_table(config: Dict, language: str = 'en') -> Dict[str, List]:
     """차트의 모든 내용을 표로 바꾼다. 그림에 다 쓰지 못한 이름, 숫자, 직접 쓴 레이블도 여기에서 읽는다."""
     labels = config['data']['labels']
     datasets = _in_deck_order(config)
+
+    def words(*names):
+        return [translate(name, language) for name in names]
+
+    def cell(dataset, value, key):
+        return show_number(value, dataset[key]) if dataset.get(key) and value is not None else value
+
     if config['type'] in POINT_CHARTS:
-        header = ['Series', 'X', 'Y'] + (['Size'] if config['type'] == 'bubble' else [])
-        rows = [([d['label'], point['x'], point['y'], point.get('size')][:len(header)]) + [_custom_text(d, point['index'])]
+        header = words('Series', 'X', 'Y') + (words('Size') if config['type'] == 'bubble' else [])
+        rows = [([d['label'], cell(d, point['x'], 'xFormat'), _with_format(config, d, point['index'], point['y']),
+                  cell(d, point.get('size'), 'sizeFormat')][:len(header)]) + [_custom_text(d, point['index'])]
                 for d in datasets for point in d['data']]
     else:
         def custom(dataset, index):
@@ -762,18 +871,18 @@ def chart_table(config: Dict) -> Dict[str, List]:
         for d in datasets:
             values = d.get('values', d['data']) if d['type'] not in POINT_CHARTS else []
             header.append(d['label'])
-            columns.append(values)
+            columns.append([_with_format(config, d, i, value) for i, value in enumerate(values)])
             if config['type'] in ROUND_CHARTS:
                 total = sum(v or 0 for v in values)
-                header.append('Share')
+                header.extend(words('Share'))
                 columns.append([f'{(v or 0) / total:.1%}' if total else None for v in values])
         rows = [[column[i] if i < len(column) else None for column in columns]
                 + ['; '.join(custom(d, i) for d in datasets if d['type'] not in POINT_CHARTS and _custom_text(d, i))]
                 for i in range(len(labels))]
         # 막대나 선 위에 겹친 산점도의 점은 항목이 아니라 자기 X값에 속한다
-        rows += [[f"X = {point['x']:,.15g}"] + [point['y'] if other is d else None for other in datasets]
+        rows += [[f"X = {point['x']:,.15g}"] + [_with_format(config, d, point['index'], point['y']) if other is d else None for other in datasets]
                  + [_custom_text(d, point['index']) and custom(d, point['index'])]
                  for d in datasets if d['type'] in POINT_CHARTS for point in d['data']]
     if any(row[-1] for row in rows):
-        return {'header': header + ['Label'], 'rows': rows}
+        return {'header': header + words('Label'), 'rows': rows}
     return {'header': header, 'rows': [row[:-1] for row in rows]}

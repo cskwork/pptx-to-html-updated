@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from enum import Enum
 
+from messages import translate
+
 
 class LogLevel(Enum):
     """로그 레벨 정의"""
@@ -73,7 +75,8 @@ class ConversionLogger:
             'smartart_extracted': 0,
             'custom_shapes_extracted': 0,
             'errors': [],
-            'warnings': []
+            'warnings': [],
+            'notes': []  # 화면에 보여 줄 문제: (심각한가, 슬라이드, 문구, 값)
         }
 
         self.start_time = datetime.now()
@@ -86,9 +89,11 @@ class ConversionLogger:
         """디버그 로그"""
         self.logger.debug(message)
 
-    def warning(self, message: str, slide_num: Optional[int] = None, exception: Optional[Exception] = None):
-        """경고 로그"""
+    def warning(self, message: str, slide_num: Optional[int] = None, exception: Optional[Exception] = None, **values):
+        """경고 로그. message는 messages.py에 있는 문구이고 values는 {이름} 자리에 들어간다."""
         slide_num = slide_num or self.current_slide
+        note = (False, slide_num, message, values)
+        message = translate(message, **values)
         warning_msg = f"[Slide {slide_num}] {message}" if slide_num else message
         if exception:
             warning_msg += f" - {type(exception).__name__}: {str(exception)}"
@@ -96,16 +101,20 @@ class ConversionLogger:
             return  # 같은 슬라이드의 같은 문제는 한 번만 알린다
         self.logger.warning(warning_msg)
         self.stats['warnings'].append(warning_msg)
+        self.stats['notes'].append(note)
 
-    def error(self, message: str, exception: Optional[Exception] = None, slide_num: Optional[int] = None):
+    def error(self, message: str, exception: Optional[Exception] = None, slide_num: Optional[int] = None, **values):
         """에러 로그"""
         slide_num = slide_num or self.current_slide
+        note = (True, slide_num, message, values)
+        message = translate(message, **values)
         error_msg = f"[Slide {slide_num}] {message}" if slide_num else message
         if exception:
             error_msg += f" - {type(exception).__name__}: {str(exception)}"
 
         self.logger.error(error_msg)
         self.stats['errors'].append(error_msg)
+        self.stats['notes'].append(note)
 
     def critical(self, message: str, exception: Optional[Exception] = None):
         """치명적 에러 로그"""
@@ -115,6 +124,7 @@ class ConversionLogger:
 
         self.logger.critical(critical_msg)
         self.stats['errors'].append(f"CRITICAL: {critical_msg}")
+        self.stats['notes'].append((True, None, message, {}))
 
     # === 통계 업데이트 메서드 ===
 
@@ -155,6 +165,12 @@ class ConversionLogger:
         self.stats['custom_shapes_extracted'] += 1
 
     # === 요약 및 보고 ===
+
+    def notes(self, language: str) -> List[Dict]:
+        """화면에 보여 줄 문제. 심각한 것부터, 내부 오류 이름은 빼고 고른 언어로 적는다."""
+        ordered = sorted(self.stats['notes'], key=lambda note: not note[0])
+        found = [{'slide': slide, 'text': translate(message, language, **values)} for _, slide, message, values in ordered]
+        return [note for index, note in enumerate(found) if note not in found[:index]]
 
     def get_summary(self) -> Dict:
         """변환 통계 요약 반환"""

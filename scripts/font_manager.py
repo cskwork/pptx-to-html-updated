@@ -87,7 +87,7 @@ class FontManager:
                 target = rel_map.get(rel_id)
                 if not target:
                     if self.logger:
-                        self.logger.warning(f"Font relationship not resolved for {typeface} ({variant_name})")
+                        self.logger.warning('An embedded font could not be used: {name}. A similar font is shown.', name=typeface)
                     continue
 
                 font_bytes = self._load_font_data(target, key)
@@ -117,8 +117,8 @@ class FontManager:
         names = [font.get('typeface') for font in fonts if font.get('typeface')]
         if names and self.logger:
             self.logger.warning(
-                f"Fonts embedded in the deck are not carried over: {', '.join(names)}. "
-                "A computer without them shows a similar font.")
+                'Fonts embedded in the deck are not carried over: {names}. A computer without them shows a similar font.',
+                names=', '.join(names))
 
     def _build_relationship_map(self, rels_xml: ET.Element) -> Dict[str, str]:
         """Relationship XML을 기반으로 ID → Target 매핑 생성"""
@@ -146,7 +146,7 @@ class FontManager:
             raw_data = bytearray(self.zip_ref.read(target))
         except KeyError:
             if self.logger:
-                self.logger.warning(f"Embedded font file missing: {target}")
+                self.logger.warning('An embedded font could not be used: {name}. A similar font is shown.', name=Path(target).name)
             return None
 
         suffix = Path(target).suffix.lower()
@@ -154,7 +154,7 @@ class FontManager:
             key_bytes = self._guid_to_bytes(guid_key)
             if not key_bytes:
                 if self.logger:
-                    self.logger.warning(f"Invalid GUID for embedded font: {guid_key}")
+                    self.logger.warning('An embedded font could not be used: {name}. A similar font is shown.', name=Path(target).name)
                 return None
 
             for idx in range(min(32, len(raw_data))):
@@ -200,7 +200,7 @@ class FontManager:
 
         except Exception as exc:
             if self.logger:
-                self.logger.error(f"Failed to convert embedded font '{typeface} ({variant})'", exception=exc)
+                self.logger.error('An embedded font could not be used: {name}. A similar font is shown.', exception=exc, name=typeface)
             return None
 
     @staticmethod

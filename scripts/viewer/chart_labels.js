@@ -29,12 +29,36 @@ const drawChart = (() => {
 
     /* ---------- 내용 ---------- */
 
-    // 소수 둘째 자리까지 쓴다. 1보다 작은 수는 0으로 뭉개지지 않게 유효 숫자 세 자리를 남긴다
-    function number(value, isPercent) {
-        const shown = isPercent ? value * 100 : value;
-        const digits = shown && Math.abs(shown) < 1 ? { maximumSignificantDigits: 3 } : { maximumFractionDigits: isPercent ? 1 : 2 };
-        return new Intl.NumberFormat(undefined, isPercent ? { style: 'percent', ...digits } : digits).format(value);
+    const EXACT_DIGITS = 10;
+    const PLAIN = { before: '', after: '', scale: 1, min: 0, max: EXACT_DIGITS, whole: 1, group: true };
+
+    // 덱의 표시 형식(number_format.py가 만든 구역 목록)대로 숫자를 쓴다. 형식이 없으면 소수를 줄이지 않는다.
+    // exact이면 형식의 자릿수보다 자세한 소수도 남긴다. 툴팁과 축은 반올림한 값을 정확한 값처럼 보이지 않게 한다
+    function showNumber(value, sections, exact) {
+        const formats = sections && sections.length ? sections : [PLAIN];
+        let section = formats[0];
+        let sign = value < 0 ? '-' : '';
+        if (value < 0 && formats.length > 1) {
+            [, section] = formats;
+            sign = '';
+        } else if (value === 0 && formats.length > 2) {
+            [, , section] = formats;
+        }
+        const { before, after, scale, min, max, whole, group } = section;
+        if (max === undefined) return before + after || !exact ? before + after : showNumber(value, null);
+        const number = Number(Math.abs(value * scale).toPrecision(15));
+        const wholeDigits = number ? Math.floor(Math.log10(number)) + 1 : 1;
+        const room = clamp(EXACT_DIGITS - wholeDigits, 0, 20);
+        const digits = new Intl.NumberFormat(undefined, {
+            useGrouping: group, minimumIntegerDigits: Math.max(1, whole),
+            minimumFractionDigits: min, maximumFractionDigits: Math.max(min, exact || section === PLAIN ? room : max)
+        }).format(number);
+        return `${sign}${before}${!exact && whole === 0 ? digits.replace(/^0(?=\D|$)/, '') : digits}${after}`;
     }
+
+    // 전체에서 차지하는 비율. 덱이 정한 형식이 없으면 소수 첫째 자리까지 쓴다
+    const showShare = (value, sections) => (sections && sections.length ? showNumber(value, sections)
+        : new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 }).format(value));
 
     // 점 하나가 덱에서 가진 값과, 그 점에 정해진 레이블
     function read(dataset, index) {
@@ -46,30 +70,32 @@ const drawChart = (() => {
             point,
             value: point ? point.y : raw,
             total: values.reduce((sum, value) => sum + (Number(value) || 0), 0),
-            label: (labels.points || {})[point ? point.index : index] || labels
+            label: { format: labels.format, shareFormat: labels.shareFormat, ...((labels.points || {})[point ? point.index : index] || labels) },
+            source: (dataset.pointFormats || {})[point ? point.index : index] || dataset.format
         };
     }
 
     function labelText(chart, dataset, index) {
-        const { point, value, total, label } = read(dataset, index);
+        const { point, value, total, label, source } = read(dataset, index);
         const parts = {
             series: () => dataset.label,
-            category: () => (point ? number(point.x) : chart.data.labels[index]),
-            value: () => number(value, label.percent),
-            share: () => number(total ? value / total : 0, true),
-            size: () => number(point ? point.size : 0)
+            category: () => (point ? showNumber(point.x, dataset.xFormat) : chart.data.labels[index]),
+            value: () => showNumber(value, label.format || source),
+            share: () => showShare(total ? value / total : 0, label.shareFormat),
+            size: () => showNumber(point ? point.size : 0, dataset.sizeFormat)
         };
         return label.text || label.parts.map(part => parts[part]()).join(label.separator || (isRound(chart) ? '\n' : ', '));
     }
 
     // 툴팁에는 빠졌을 수 있는 내용(직접 쓴 레이블, 비율, 거품 크기)까지 쓴다
     function tooltipLines({ chart, dataset, dataIndex }) {
-        const { point, value, total, label } = read(dataset, dataIndex);
+        const { point, value, total, label, source } = read(dataset, dataIndex);
         const { scales = {}, indexAxis } = chart.config.options;
         const axis = scales[indexAxis === 'y' && !point ? dataset.xAxisID || 'x' : dataset.yAxisID || 'y'];
-        let text = number(value, label.percent || (!dataset.values && axis?.ticks?.format?.style === 'percent'));
-        if (point) text = `(${number(point.x)}, ${text})${point.size === undefined ? '' : `, size ${number(point.size)}`}`;
-        if (isRound(chart) && total) text += ` (${number(value / total, true)})`;
+        const formats = [source, label.format, !dataset.values && axis?.ticks?.numberFormat];
+        let text = showNumber(value, formats.find(format => format && format.length), true);
+        if (point) text = `(${showNumber(point.x, dataset.xFormat, true)}, ${text})${point.size === undefined ? '' : `, size ${showNumber(point.size, dataset.sizeFormat, true)}`}`;
+        if (isRound(chart) && total) text += ` (${showShare(value / total)})`;
         const lines = `${dataset.label}: ${text}${label.text ? `\n${label.text}` : ''}`;
         return wrap(chart.ctx, lines, fontOf(RETRY_SIZE), chart.width * 0.7).lines;
     }
@@ -187,8 +213,8 @@ const drawChart = (() => {
             }
         };
         Object.values(options.scales || {}).forEach(scale => {
-            // 백분율 축은 0%, 10%처럼 필요한 자릿수만 쓴다
-            if (scale.ticks.format?.style === 'percent') scale.ticks.callback = tick => number(tick, true);
+            const { numberFormat } = scale.ticks;
+            if (numberFormat) scale.ticks.callback = tick => showNumber(tick, numberFormat, true);
             // Chart.js는 세로축과 범례에 폭을 똑같이 나눠 주고, 넘치는 숫자의 앞을 자른다
             scale.beforeFit = axis => {
                 if (!axis.isHorizontal()) axis.maxWidth = Math.max(axis.maxWidth, chart.width * 0.6);
@@ -563,9 +589,10 @@ const drawChart = (() => {
 
     // 차트를 그린다. 그림 영역이 너무 작아지면 글자를 줄여 한 번 더 그리고, 그래도 작으면 null이다
     // 축의 뜻이 분명하지 않은 차트는 그리지 않는다. 변환기가 tableOnly로 정한다
-    return (canvas, config) => {
+    // maxSize는 덱의 크기가 아닌 캔버스에 그릴 때 글자의 최대 크기다
+    return (canvas, config, maxSize = Infinity) => {
         if (config.tableOnly) return null;
-        for (const size of [Infinity, RETRY_SIZE]) {
+        for (const size of [maxSize, Math.min(maxSize, RETRY_SIZE)]) {
             const attempt = JSON.parse(JSON.stringify(config));
             limitText(attempt.options, size);
             const chart = new Chart(canvas, { ...attempt, plugins: [plugin] });

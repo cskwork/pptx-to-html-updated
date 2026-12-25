@@ -293,7 +293,7 @@ def test_wrong_files_get_a_reason(tmp_path, content, reason):
     deck.write_bytes(content)
     with pytest.raises(InputError, match=reason):
         check_presentation(deck)
-    assert reason in json.loads(convert_for_browser(str(deck), str(tmp_path / 'work')))['error']
+    assert reason in json.loads(convert_for_browser(str(deck), str(tmp_path / 'work')))['error']['en']
 
 
 def test_browser_entry_returns_a_page_and_a_bundle(tmp_path):
@@ -301,7 +301,7 @@ def test_browser_entry_returns_a_page_and_a_bundle(tmp_path):
     shutil.copyfile(str(SAMPLE), str(deck))
     steps = []
     summary = json.loads(convert_for_browser(str(deck), str(tmp_path), False, lambda n, total: steps.append((n, total))))
-    assert summary == {'slides': 6, 'charts': 3, 'tables': 1, 'media': 0, 'notes': []}
+    assert summary == {'slides': 6, 'charts': 3, 'tables': 1, 'media': 0, 'notes': {'en': [], 'ko': []}}
     assert steps[-1] == (6, 6)
     assert (tmp_path / 'single.html').is_file()
     with zipfile.ZipFile(tmp_path / 'bundle.zip') as bundle:

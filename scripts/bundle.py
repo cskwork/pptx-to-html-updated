@@ -23,6 +23,7 @@ _ICONS = {
     'next': '<path d="m9 5 7 7-7 7"/>',
     'overview': '<rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/>'
                 '<rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/>',
+    'charts': '<path d="M4 20h16M7 16v-5M12 16V6M17 16v-8"/>',
     'fullscreen': '<path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/>',
 }
 
@@ -63,6 +64,7 @@ def build_page(title: str, language: str, slides: List[str], width: float, heigh
 {_button('next', 'Next slide', 'Right arrow')}
 </div>
 <div class="tools">
+{_button('charts', 'Chart data', 'D', ' hidden')}
 {_button('overview', 'All slides', 'O', ' aria-pressed="false"')}
 {_button('fullscreen', 'Full screen', 'F')}
 </div>
@@ -71,6 +73,14 @@ def build_page(title: str, language: str, slides: List[str], width: float, heigh
 </body>
 </html>
 '''
+
+
+def build_index(page: str) -> str:
+    """웹에 올린 폴더의 첫 주소에서 덱으로 보내는 쪽"""
+    target = file_url(page)
+    return (f'<!DOCTYPE html>\n<html>\n<head>\n<meta charset="UTF-8">\n<title>{html.escape(Path(page).stem)}</title>\n'
+            f'<meta http-equiv="refresh" content="0; url={target}">\n</head>\n'
+            f'<body><a href="{target}">{html.escape(Path(page).stem)}</a></body>\n</html>\n')
 
 
 def build_stylesheet(width: float, height: float, font_stacks: Dict[str, str], font_faces: List[str]) -> str:

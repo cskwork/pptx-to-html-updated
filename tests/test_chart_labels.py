@@ -94,7 +94,7 @@ def check_rules(config, chart):
     words = {word for name in whole for word in name.split()}
     for text in chart['texts']:
         shown = text['text']
-        if text['kind'] == 'label' or shown.replace(',', '').replace('.', '').replace('-', '').replace('%', '').isdigit():
+        if text['kind'] == 'label' or shown.replace(',', '').replace('.', '').replace('-', '').replace('%', '').replace('₩', '').isdigit():
             continue
         has_titles = [node.get('title', {}).get('display') for node in (config['options']['plugins'], *config['options'].get('scales', {}).values())]
         if any(has_titles) or any(ord(letter) > 0x2e80 for letter in shown):
@@ -378,7 +378,7 @@ def test_label_above_a_fixed_axis_maximum_has_room():
 
 
 def test_small_numbers_do_not_become_zero():
-    assert texts(draw(bars(series('A', [0.0042, 1234.567], SHOW_VALUE)))) == ['0.0042', '1,234.57']
+    assert texts(draw(bars(series('A', [0.0042, 1234.567], SHOW_VALUE)))) == ['0.0042', '1,234.567']
 
 
 @pytest.mark.parametrize('kind', ['pie', 'doughnut'])
@@ -403,6 +403,30 @@ def test_what_is_left_out_is_in_the_tooltip():
               '<c:showVal/></c:dLbls>')
     assert [mark['tooltip'] for mark in draw(bars(series('A', [1, 2], custom)))['marks']] == ['A: 1', 'A: 2 Best month']
     assert draw(f'<c:pieChart>{series("S", [1, 3])}</c:pieChart>')['marks'][0]['tooltip'] == 'S: 1 (25%)'
+
+
+def formatted(name, values, code, labels=SHOW_VALUE):
+    return series(name, values, labels).replace('<c:numCache>', f'<c:numCache><c:formatCode>{code}</c:formatCode>')
+
+
+def test_labels_tooltips_and_axis_keep_the_decimals_of_the_deck():
+    chart = draw(line(formatted('Rate', [0.0312, 0.0345, 0.0398, 0.0421], '0.00%')) + '<c:catAx/>')
+    assert texts(chart) == ['4.21%', '3.98%', '3.45%', '3.12%']
+    assert [mark['tooltip'] for mark in chart['marks']] == ['Rate: 3.12%', 'Rate: 3.45%', 'Rate: 3.98%', 'Rate: 4.21%']
+    assert '4.00%' in drawn_names(chart)
+
+
+def test_currency_signs_stay_on_labels_tooltips_and_axis():
+    chart = draw(bars(formatted('Sales', [1250000, -820000], '₩#,##0;[Red]-₩#,##0')))
+    assert sorted(texts(chart)) == ['-₩820,000', '₩1,250,000']
+    assert [mark['tooltip'] for mark in chart['marks']] == ['Sales: ₩1,250,000', 'Sales: -₩820,000']
+    assert '₩500,000' in drawn_names(chart)
+
+
+def test_tooltip_does_not_repeat_the_rounding_of_a_label():
+    rounded = '<c:dLbls><c:numFmt formatCode="0%" sourceLinked="0"/><c:showVal/></c:dLbls>'
+    chart = draw(bars(formatted('Rate', [0.0398], '0.00%', rounded)))
+    assert texts(chart) == ['4%'] and chart['marks'][0]['tooltip'] == 'Rate: 3.98%'
 
 
 def white(position=None):
