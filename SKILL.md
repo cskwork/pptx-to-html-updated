@@ -26,7 +26,7 @@ Inspect the result for features actually present in this deck:
 | Feature | Converter path | What to verify |
 |---|---|---|
 | Text, shapes, backgrounds, images, tables, hyperlinks, media | Main converter | Position, layering, formatting, missing content, links, and browser media playback |
-| Charts | `scripts/chart_extractor.py` | Extracted series/labels and chart type; 3D is drawn flat, stock and surface charts are skipped |
+| Charts | `scripts/chart_extractor.py` | Extracted series/labels and chart type; number formats kept; 3D is drawn flat, stock and surface charts become a table of their numbers |
 | Custom shapes | `scripts/shape_geometry.py` | SVG geometry and positioning |
 | SmartArt | `scripts/smartart_parser.py` | Drawn from the saved diagram drawing; without one, only a text list appears |
 | Animations and effects | `scripts/animation_handler.py` | Entrance effects autoplay in order instead of waiting for clicks; exit, emphasis and path effects are skipped |

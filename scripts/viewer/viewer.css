@@ -66,7 +66,7 @@ body {
 .deck-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; color: var(--viewer-muted); }
 .pager, .tools { display: flex; align-items: center; gap: 4px; }
 .tools { justify-content: flex-end; }
-#counter { min-width: 72px; text-align: center; font-variant-numeric: tabular-nums; }
+#counter { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums; }
 
 .controls button {
     display: grid;
@@ -80,6 +80,9 @@ body {
     cursor: pointer;
 }
 
+.controls #charts { display: flex; align-items: center; justify-content: center; gap: 6px; width: auto; padding: 0 12px 0 10px; font: 600 13px/1 system-ui, sans-serif; white-space: nowrap; }
+.controls [hidden] { display: none !important; }
+
 .controls button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
 .controls button:disabled { opacity: 0.35; cursor: default; }
 .controls button[aria-pressed="true"] { color: var(--viewer-accent); }
@@ -87,14 +90,24 @@ body {
 
 :is(.controls button, .slide-pick, .slide a):focus-visible, .ppt-link:focus-visible > * { outline: 3px solid var(--viewer-accent); outline-offset: -3px; }
 
-/* 전체 화면에서는 움직임이 멈추면 도구 막대를 숨긴다 */
-:fullscreen .controls { position: fixed; inset: auto 0 0; height: var(--bar-height); transition: transform 0.2s ease; }
-:fullscreen.idle .controls:not(:focus-within) { transform: translateY(100%); }
-:fullscreen.idle { cursor: none; }
+/* 크게 볼 때는 움직임이 멈추면 도구 막대를 숨긴다 */
+.big .controls { position: fixed; inset: auto 0 0; height: var(--bar-height); transition: transform 0.2s ease; }
+.big.idle .controls:not(:has(:focus-visible)) { transform: translateY(100%); }
+.big.idle { cursor: none; }
+
+/* 세로로 든 휴대폰: 화면 전체를 오른쪽으로 눕혀, 휴대폰을 돌리면 슬라이드가 화면을 채운다 */
+.turned { overflow: hidden; }
+.turned body { position: fixed; top: 0; left: 100vw; width: 100vh; width: 100dvh; height: 100vw; transform: rotate(90deg); transform-origin: 0 0; }
 
 @media (max-width: 560px) {
-    .controls { grid-template-columns: auto 1fr; padding-left: 8px; }
-    .deck-title { display: none; }
+    html:not(.turned) .controls { grid-template-columns: auto 1fr; gap: 4px; padding: 0 4px; }
+    html:not(.turned) .deck-title { display: none; }
+    html:not(.turned) #counter { min-width: 52px; }
+}
+@media (max-width: 340px) {
+    html:not(.turned) .controls #charts { width: 40px; padding: 0; }
+    html:not(.turned) .controls #charts span { display: none; }
+    html:not(.turned) .controls button { width: 40px; }
 }
 
 /* ---------- 모든 슬라이드 보기 ---------- */
@@ -186,6 +199,11 @@ body {
     opacity: 0;
 }
 .chart-element:hover .chart-data-button, .chart-data-button:focus-visible, .chart-panel + .chart-data-button { opacity: 1; }
+/* 손가락으로 쓰는 화면에서는 차트를 가리지 않는다. 차트를 누르거나 도구 막대의 단추로 연다 */
+@media (hover: none) {
+    .chart-element { cursor: pointer; }
+    .chart-element .chart-data-button { display: none; }
+}
 /* 오른쪽 위에 있는 View data 단추를 피해 글자가 흐른다 */
 .chart-element > .chart-panel caption::before { content: ''; float: right; width: calc(104px / var(--stage-scale, 1)); height: calc(34px / var(--stage-scale, 1) - 8px); }
 .chart-data-button:focus-visible { outline: calc(3px / var(--stage-scale, 1)) solid var(--viewer-accent); }
@@ -194,14 +212,21 @@ body {
     margin: auto;
     width: min(720px, calc(100vw - 24px));
     max-height: calc(100dvh - 24px);
+    padding: 0;
     border: 0;
-    border-radius: 10px;
+    border-radius: 12px;
+    overflow: hidden;
     background: #fff;
     color: #111;
 }
+.chart-dialog:focus { outline: none; }
 .chart-dialog[open] { display: flex; flex-direction: column; }
+.turned .chart-dialog { inset: 50% auto auto 50%; margin: 0; width: min(720px, calc(100dvh - 24px)); max-height: calc(100vw - 24px); transform: translate(-50%, -50%) rotate(90deg); }
+.chart-dialog canvas { display: block; margin: 0 0 12px; border-radius: 6px; }
+.chart-dialog canvas.on-dark { background: #1f1f26; }
+.chart-dialog .chart-data + :is(canvas, .chart-data) { margin-top: 28px; }
 .chart-dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
-.chart-dialog .chart-panel { flex: 0 1 auto; min-height: 0; height: auto; padding: 8px; }
+.chart-dialog .chart-panel { flex: 0 1 auto; min-height: 0; height: auto; padding: 12px 8px; overscroll-behavior: contain; }
 .chart-dialog form { flex: none; padding: 10px 16px; border-top: 1px solid rgba(128, 128, 128, 0.4); text-align: right; }
 .chart-dialog button { min-width: 88px; min-height: 44px; border: 0; border-radius: 8px; background: var(--viewer-bar); color: var(--viewer-text); font: 600 15px/1 system-ui, sans-serif; cursor: pointer; }
 .chart-dialog :is(button, .chart-panel):focus-visible { outline: 3px solid var(--viewer-accent); outline-offset: -3px; }
@@ -230,7 +255,7 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
     .slide.active .ppt-animated { animation: none; }
-    .progress-bar span, :fullscreen .controls { transition: none; }
+    .progress-bar span, .big .controls { transition: none; }
 }
 
 /* ---------- 인쇄와 PDF 저장: 한 쪽에 한 장 ---------- */

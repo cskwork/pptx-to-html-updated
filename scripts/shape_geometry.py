@@ -108,7 +108,7 @@ class ShapeGeometryConverter:
                 path = self.preset_shapes[preset_type]()
             else:
                 if preset_type not in self.PLAIN_PRESETS and self.logger:
-                    self.logger.warning(f'Shape "{preset_type}" is not supported yet and is drawn as a rectangle')
+                    self.logger.warning('Shape "{kind}" is not supported yet and is drawn as a rectangle', kind=preset_type)
                 return None
 
             svg_geom = {

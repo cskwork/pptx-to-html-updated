@@ -55,17 +55,24 @@ output/
 | Next, previous | Arrow keys, Space, Page Up/Down, swipe, on-screen buttons |
 | First, last | Home, End |
 | All slides | `O` |
-| Full screen | `F` |
-| All axis titles, names and numbers of a chart | Point at the chart, tap it or press Tab, then choose **View data** |
+| Full screen | `F`. On a phone held upright, wide slides are turned sideways to fill the screen |
+| All axis titles, names and numbers of a chart | `D` or the chart button in the bar. You can also tap the chart, or point at it and choose **View data**. On small screens the chart is drawn again at a readable size |
+| Language | English or Korean, from the browser. Add `?lang=ko` or `?lang=en` to choose |
 | Link to one slide | Add `?slide=3` to the address |
 | Save as PDF | Print from the browser. Each slide becomes one page. |
+
+### Put it online
+
+Upload the whole output folder to any static web host. The folder in the web version's ZIP has an `index.html` that opens the deck, so its address works without a file name. The command line does not write that file; link to `deck.html` instead.
+
+A page that shows a deck in an `<iframe>` can post `{ pptxSlide: 3 }` or `{ pptxStep: 1 }` to it to change the slide. The deck posts `{ pptxExpand: true }` when it wants the whole window and `{ pptxExpand: false }` afterwards. Both work without this.
 
 ## What converts, and its limits
 
 | In the deck | In the web page | Limits |
 |---|---|---|
 | Text | Fonts, sizes, colours, bullets, numbering and spacing, including everything set on the layout or master | Fonts embedded in the deck are not carried over and are listed in the report. On a computer without the original font, a similar one is used and lines can break differently |
-| Charts | Bar, column, line, area, pie, doughnut, scatter, radar, bubble and combined charts, drawn by Chart.js | 3D charts are drawn flat. Labels and axes show plain numbers and percentages, without currency signs or other number formats. Each chart uses one text size. A chart can have a second value axis, at the right or, for horizontal bars, at the top; its bars stand beside the others instead of over them. When the deck hides that second axis, its series share the first scale. Axis combinations that cannot be read reliably become a table, and the report says so. Logarithmic axes are drawn with even steps, also with a line in the report. A second category axis is not drawn, and its names are listed in **View data**. Where space is short, long names and axis titles end in “…”, and some category names and value labels are left out. A chart that is too small for its text becomes a table. Point at a chart, tap it or press Tab, then choose **View data** to see every axis title, name and number in full. Of categories with several levels, such as quarters under years, the chart shows the innermost level and the table shows all. Stock, surface and map charts are skipped with a warning |
+| Charts | Bar, column, line, area, pie, doughnut, scatter, radar, bubble and combined charts, drawn by Chart.js | 3D charts are drawn flat. Labels, axes and tooltips keep the currency signs, units and decimals of the deck; fractions, dates and scientific formats are shown as plain numbers and reported. Axes that PowerPoint shows in thousands or millions are written out in full. Each chart uses one text size. A chart can have a second value axis, at the right or, for horizontal bars, at the top; its bars stand beside the others instead of over them. When the deck hides that second axis, its series share the first scale. Axis combinations that cannot be read reliably become a table, and the report says so. Logarithmic axes are drawn with even steps, also with a line in the report. A second category axis is not drawn, and its names are listed in **View data**. Where space is short, long names and axis titles end in “…”, and some category names and value labels are left out. A chart that is too small for its text becomes a table. Point at a chart, tap it or press Tab, then choose **View data** to see every axis title, name and number in full. Of categories with several levels, such as quarters under years, the chart shows the innermost level and the table shows all. Stock, surface and pie-of-pie charts become a table of their numbers. Map, waterfall, treemap and other newer charts are skipped with a warning |
 | Tables | Merged cells, header and total rows, banding, borders | Built-in styles that PowerPoint does not store in the file lose their colours, except the default Medium Style 2 family |
 | Shapes | Common presets, connectors and freeform outlines as SVG | Other presets become rectangles. Pattern fills, fills shared by a group and outlines defined by formulas are not reproduced. All are reported |
 | Animations | Entrance effects, played in order when the slide opens | They do not wait for clicks. Exit, emphasis and motion path effects are skipped |
@@ -96,6 +103,7 @@ python tools/build_site.py      # after changing scripts/: refreshes the web con
 ├── scripts/                         # the converter; see docs/architecture.md
 │   ├── convert_pptx_to_html_v2.py   # command line and slide processing
 │   ├── browser_entry.py             # entry point for the web version
+│   ├── number_format.py, messages.py  # Excel number formats; messages in English and Korean
 │   ├── bundle.py, viewer/           # page assembly and the slide viewer
 │   ├── placeholders.py, text_styles.py, theme.py   # what a slide inherits
 │   └── chart_extractor.py, shape_geometry.py, animation_handler.py, ...

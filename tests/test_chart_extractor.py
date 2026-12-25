@@ -84,7 +84,7 @@ def test_single_bar_keeps_its_own_colour():
 
 @pytest.mark.parametrize('code, label', [
     ('mmm', 'Mar'), ('mmm-yy', 'Mar-26'), ('m/d/yyyy', '3/5/2026'), ('[$-409]d\\-mmm;@', '5-Mar'),
-    ('yyyy"년" m"월"', '2026년 3월'), ('yyyy-mm-dd h:mm', '2026-03-05'), ('[Red]0.00', '46086'), ('General', '46086')
+    ('yyyy"년" m"월"', '2026년 3월'), ('yyyy-mm-dd h:mm', '2026-03-05'), ('[Red]0.00', '46086.00'), ('General', '46086')
 ])
 def test_category_dates_follow_their_format(code, label):
     points = f'<c:cat><c:numRef><c:numCache><c:formatCode>{code}</c:formatCode><c:pt idx="0"><c:v>46086</c:v></c:pt></c:numCache></c:numRef></c:cat>'
@@ -102,7 +102,7 @@ def test_axis_follows_the_percent_format_of_its_data():
     linked = '<c:numFmt formatCode="General" sourceLinked="1"/>'
     fixed = '<c:numFmt formatCode="General" sourceLinked="0"/>'
     ticks = [build(bars(data, axes=axis))['options']['scales']['y']['ticks'] for axis in ('', linked, fixed)]
-    assert ['format' in tick for tick in ticks] == [True, True, False]
+    assert ['numberFormat' in tick for tick in ticks] == [True, True, False]
 
 
 def test_line_points_stand_between_the_ticks_unless_the_deck_says_otherwise():
@@ -168,14 +168,46 @@ def test_one_bar_may_have_its_own_label():
     assert spec == {'parts': [], 'points': {'1': {'parts': ['value'], 'text': 'Best month'}}}
 
 
-def test_unsupported_chart_is_left_out():
-    assert build(f'<c:stockChart>{series("A", [1])}</c:stockChart>') is None
-
-
-def test_unsupported_part_of_a_combined_chart_is_reported():
+@pytest.mark.parametrize('volume', ['', bars(series('Volume', [100, 200]))])
+def test_chart_that_cannot_be_drawn_keeps_its_numbers_in_a_table(volume):
     logger = ConversionLogger()
-    build(bars(series('Volume', [1])) + f'<c:stockChart>{series("Close", [2])}</c:stockChart>', logger=logger)
-    assert 'left out' in str(logger.stats['warnings'])
+    logger.current_slide = 5
+    config = build(volume + f'<c:stockChart>{series("Open", [1, 2])}{series("Close", [2, None])}</c:stockChart>', logger=logger)
+    assert config['tableOnly'] is True and chart_name(config, 'ko-KR') == '주식형 차트'
+    table = chart_table(config)
+    assert table['header'][-2:] == ['Open', 'Close'] and [row[-2:] for row in table['rows']] == [[1, 2], [2, None]]
+    assert ('Volume' in table['header']) is bool(volume)
+    note, = logger.notes('ko')
+    assert note['slide'] == 5 and '주식형 차트는' in note['text'] and '.xml' not in note['text']
+
+
+def test_undrawable_chart_without_numbers_is_left_out():
+    assert build('<c:stockChart><c:ser/></c:stockChart>') is None
+
+
+def with_format(name, values, code, extra=''):
+    return series(name, values, extra).replace('<c:numCache>', f'<c:numCache><c:formatCode>{code}</c:formatCode>')
+
+
+def test_table_shows_currency_and_every_decimal():
+    assert chart_table(build(bars(with_format('A', [1250000, 1250000.5], '₩#,##0'))))['rows'] == [['Q1', '₩1,250,000'], ['Q2', '₩1,250,000.5']]
+    assert chart_table(build(bars(with_format('A', [0.0312, 0.0398], '0%'))))['rows'] == [['Q1', '3.12%'], ['Q2', '3.98%']]
+
+
+def test_number_format_that_cannot_be_kept_is_reported():
+    logger = ConversionLogger()
+    config = build(bars(with_format('A', [0.5, 0.25], '# ?/?')), logger=logger)
+    assert 'format' not in config['data']['datasets'][0]
+    assert '# ?/?' in str(logger.stats['warnings'])
+
+
+def test_display_units_are_reported_and_never_mixed_with_full_numbers():
+    logger = ConversionLogger()
+    labels = '<c:dLbls><c:numFmt formatCode="#,##0&quot;K&quot;" sourceLinked="0"/><c:showVal/></c:dLbls>'
+    config = build(bars(series('A', [1250000], labels), axes='<c:numFmt formatCode="#,##0&quot;K&quot;"/><c:dispUnits><c:builtInUnit val="thousands"/></c:dispUnits>'),
+                   logger=logger)
+    assert 'format' not in config['data']['datasets'][0]['valueLabels'] and 'numberFormat' not in config['options']['scales']['y']['ticks']
+    assert 'larger units' in str(logger.stats['warnings'])
 
 
 def test_chart_can_be_read_as_a_table():

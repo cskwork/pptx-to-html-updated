@@ -23,11 +23,12 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=JetBrains+Mono:wght@400;500&family=Public+Sans:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
-  <script src="app.js" defer></script>
+  <script src="language.js"></script>
+  <script src="app.js" type="module"></script>
   <script src="converter.js" type="module"></script>
 </head>
 <body id="top">
-  <a class="skip-link" href="#main">Skip to content</a>
+  <a class="skip-link" href="#main" data-t="skip">Skip to content</a>
 
   <header class="site-header">
     <nav class="nav container" aria-label="Main">
@@ -36,17 +37,18 @@
         PPTX to HTML
       </a>
       <div class="nav-links">
-        <a href="#features">What converts</a>
-        <a href="#quickstart">Command line</a>
-        <a href="#docs">Docs</a>
+        <a href="#features" data-t="nav-features">What converts</a>
+        <a href="#quickstart" data-t="nav-command">For developers</a>
+        <a href="#docs" data-t="nav-docs">Docs</a>
         <a href="https://github.com/cskwork/pptx-to-html-updated" target="_blank" rel="noopener">GitHub</a>
       </div>
+      <button class="language" type="button" id="language" lang="ko">한국어</button>
       <details class="menu">
         <summary aria-label="Menu"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
         <div class="nav-links">
-        <a href="#features">What converts</a>
-        <a href="#quickstart">Command line</a>
-        <a href="#docs">Docs</a>
+        <a href="#features" data-t="nav-features">What converts</a>
+        <a href="#quickstart" data-t="nav-command">For developers</a>
+        <a href="#docs" data-t="nav-docs">Docs</a>
         <a href="https://github.com/cskwork/pptx-to-html-updated" target="_blank" rel="noopener">GitHub</a>
         </div>
       </details>
@@ -57,31 +59,34 @@
     <section class="hero" aria-labelledby="hero-title">
       <div class="container">
         <div class="hero-head">
-          <h1 id="hero-title">Turn a PowerPoint deck into a web page</h1>
-          <p>Text stays text, charts stay charts, and links still work. The deck is converted inside this browser tab and is never uploaded.</p>
+          <h1 id="hero-title" data-t="hero-title">Turn a PowerPoint deck into a web page</h1>
+          <p data-t="hero-text">Choose a .pptx and get slides that open in any browser. Text stays text and charts stay charts. The file is converted inside this browser tab and is never uploaded.</p>
         </div>
 
         <div class="workbench" id="convert">
           <div class="panel">
             <div class="state" data-state="idle">
+              <button class="btn back" type="button" id="back-to-result" hidden data-t="back-to-result">Back to my result</button>
               <label class="drop">
                 <input class="sr-only" type="file" id="deck" accept=".pptx,.pptm,.ppsx,.potx,application/vnd.openxmlformats-officedocument.presentationml.presentation">
                 <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
-                <strong>Choose a .pptx deck</strong>
-                <span class="or-drop">or drop it anywhere on this page</span>
+                <strong data-t="choose">Choose a .pptx deck</strong>
+                <span class="or-drop" data-t="or-drop">or drop it anywhere on this page</span>
               </label>
-              <label class="option"><input type="checkbox" id="skip-hidden"> Skip hidden slides</label>
-              <button class="btn" type="button" id="use-sample">Convert the sample deck</button>
-              <p class="fine">The first conversion downloads about 7 MB of converter code.</p>
+              <div class="idle-options">
+                <label class="option"><input type="checkbox" id="skip-hidden"> <span data-t="skip-hidden">Skip hidden slides</span></label>
+                <button class="btn" type="button" id="use-sample" data-t="use-sample">Try it with the sample</button>
+              </div>
+              <p class="fine" data-t="download-size">The first conversion downloads about 7 MB of converter code.</p>
               <noscript><p class="fine">Converting here needs JavaScript. The command line version below works without it.</p></noscript>
             </div>
 
             <div class="state" data-state="busy" hidden>
-              <h2 tabindex="-1">Converting</h2>
+              <h2 tabindex="-1" data-t="converting">Converting</h2>
               <p class="deck-name" data-deck-name></p>
               <div class="meter waiting" id="meter" role="progressbar" aria-labelledby="stage" aria-valuemin="0" aria-valuemax="100"><span></span></div>
               <p id="stage"></p>
-              <button class="btn push" type="button" id="cancel">Cancel</button>
+              <button class="btn push" type="button" id="cancel" data-t="cancel">Cancel</button>
             </div>
 
             <div class="state" data-state="done" hidden>
@@ -89,26 +94,41 @@
               <p class="deck-name" data-deck-name></p>
               <p id="counts"></p>
               <details class="notes" id="notes"><summary></summary><ul></ul></details>
-              <a class="btn btn-primary" id="save-page">Download one HTML file</a>
-              <a class="btn" id="save-bundle">Download a folder (.zip)</a>
-              <button class="btn" type="button" data-restart>Convert another deck</button>
-              <p class="fine">Both open without a server or an internet connection.</p>
+              <a class="btn btn-primary save" id="save-page"><strong data-t="save-page">Download one HTML file</strong><span data-t="save-page-use">To send by email or messenger</span></a>
+              <a class="btn save" id="save-bundle"><strong data-t="save-bundle">Download a folder (.zip)</strong><span data-t="save-bundle-use">To put on a website</span></a>
+              <p class="fine" data-t="keep">Reloading or closing this page discards the result, so download it first.</p>
+              <details class="share">
+                <summary data-t="share">How to share it as a link</summary>
+                <ol>
+                  <li data-t="share-1">Download the <b>folder (.zip)</b> and extract it.</li>
+                  <li data-t="share-2"><a href="https://app.netlify.com/signup" target="_blank" rel="noopener">Sign up for Netlify</a> (free) or log in. If you skip this, the link asks for a password and soon stops working.</li>
+                  <li data-t="share-3">In the same browser, open <a href="https://app.netlify.com/drop" target="_blank" rel="noopener">Netlify Drop</a> and drag in the folder that has <b>index.html</b> directly inside.</li>
+                  <li data-t="share-4">On the project's page, press <b>Make public</b> if you see it. Until then, only you can open the link.</li>
+                  <li data-t="share-5">Copy the address ending in <b>netlify.app</b>. Check that it opens in a private window, then send it.</li>
+                </ol>
+                <p class="fine" data-t="share-note">Netlify is a separate service. Once the project is public, anyone with the address can open it, so for confidential decks give the folder to whoever runs your company website.</p>
+              </details>
+              <button class="btn quiet" type="button" data-restart data-t="another">Convert another deck</button>
             </div>
 
             <div class="state" data-state="error" hidden>
-              <h2 tabindex="-1">Not converted</h2>
+              <h2 tabindex="-1" data-t="not-converted">Not converted</h2>
               <p class="deck-name" data-deck-name></p>
               <p id="reason"></p>
-              <button class="btn btn-primary push" type="button" id="retry">Try again</button>
-              <button class="btn" type="button" data-restart>Choose another deck</button>
+              <button class="btn btn-primary push" type="button" id="retry" data-t="retry">Try again</button>
+              <button class="btn" type="button" data-restart data-t="choose-another">Choose another deck</button>
             </div>
           </div>
 
           <div class="viewer">
             <div class="viewer-bar">
-              <span id="viewer-label">Sample deck, converted by this tool</span>
-              <a href="demo/sample-deck.pptx" download id="sample-source">Get the .pptx</a>
-              <button type="button" id="show-sample" hidden>Show the sample</button>
+              <span id="sample-label" data-t="sample-label">Sample deck, converted by this tool</span>
+              <span id="deck-label" hidden></span>
+              <div class="views" id="views" role="group" aria-label="Preview" hidden>
+                <button type="button" id="show-deck" aria-pressed="true" data-t="my-deck">Result</button>
+                <button type="button" id="show-sample" aria-pressed="false" data-t="sample">Sample</button>
+              </div>
+              <a href="demo/sample-deck.pptx" download id="sample-source" data-t="sample-source">Get the .pptx</a>
             </div>
             <iframe id="sample-view" src="demo/sample-deck.html" title="Sample deck converted to HTML" allow="fullscreen"></iframe>
           </div>
@@ -119,63 +139,79 @@
     <section id="features" class="section" aria-labelledby="features-title">
       <div class="container">
         <div class="section-head">
-          <h2 id="features-title">What converts, and what does not</h2>
-          <p>After each conversion you get a list of the pictures, shapes and charts that need a second look.</p>
+          <h2 id="features-title" data-t="features-title">What converts, and what does not</h2>
+          <p data-t="features-text">After each conversion you get a list of the slides that need a second look.</p>
         </div>
         <table class="matrix" id="phases">
-          <thead><tr><th scope="col">In the deck</th><th scope="col">In the web page</th><th scope="col">Limits</th><th scope="col"><span class="sr-only">Example</span></th></tr></thead>
+          <thead><tr><th scope="col" data-t="col-deck">In the deck</th><th scope="col" data-t="col-page">In the web page</th><th scope="col" data-t="col-limits">Limits</th><th scope="col"><span class="sr-only" data-t="col-example">Example</span></th></tr></thead>
           <tbody>
             <tr>
-              <th scope="row">Text</th>
-              <td>Fonts, sizes, colours, bullets, numbering and spacing, including everything set only on the slide master.</td>
-              <td>Fonts embedded in the deck are not carried over. On a computer without the original font, a similar one is used, so lines can break differently.</td>
-              <td><a class="see" href="demo/sample-deck.html?slide=6" data-show-slide="6">See slide 6<span class="sr-only"> of the sample deck</span></a></td>
+              <th scope="row" data-t="text">Text</th>
+              <td data-t="text-page">Fonts, sizes, colours, bullets, numbering and spacing, including everything set only on the slide master.</td>
+              <td data-t="text-limits">Fonts embedded in the deck are not carried over. On a computer without the original font, a similar one is used, so lines can break differently.</td>
+              <td><a class="see" href="demo/sample-deck.html?slide=6" data-show-slide="6" data-t="see-6">See slide 6<span class="sr-only"> of the sample deck</span></a></td>
             </tr>
             <tr>
-              <th scope="row">Charts</th>
-              <td>Column, bar, line, area, pie, doughnut, scatter, radar and bubble. Point at a mark to read its value. Point at a chart, tap it or press Tab to get <strong>View data</strong>, a table with the full title, axis titles, names and numbers.</td>
-              <td>3D charts are drawn flat. Labels and axes show plain numbers and percentages, without currency signs or other number formats. Each chart uses one text size. A chart can have a second value axis, at the right or, for horizontal bars, at the top; its bars stand beside the others instead of over them. When the deck hides that second axis, its series share the first scale. Axis combinations that cannot be read reliably become a table, and the report says so. Logarithmic axes are drawn with even steps, also with a line in the report. A second category axis is not drawn, and its names are listed in <strong>View data</strong>. Where space is short, long names and axis titles end in “…”, and some category names and value labels are left out. A chart that is too small for its text becomes a table. <strong>View data</strong> shows every axis title, name and number in full. Of categories with several levels, such as quarters under years, the chart shows the innermost level and the table shows all. Stock, surface and map charts are left out and named in the report.</td>
-              <td><a class="see" href="demo/sample-deck.html?slide=3" data-show-slide="3">See slide 3<span class="sr-only"> of the sample deck</span></a></td>
+              <th scope="row" data-t="charts">Charts</th>
+              <td data-t="charts-page">Column, bar, line, area, pie, doughnut, scatter, radar and bubble. Currency signs, units and decimals stay as in the deck. Point at a mark to read its value, or open <strong>View data</strong> for a table with every number.</td>
+              <td data-t="charts-limits">
+                <dl class="limits">
+                  <dt>Not drawn</dt><dd>Stock and surface charts become a table of their numbers. Map, waterfall, treemap and other newer charts are left out.</dd>
+                  <dt>Looks different</dt><dd>3D charts are flat. Logarithmic axes get even steps. Where space is short, long names end in “…” and some labels are left out.</dd>
+                  <dt>Numbers</dt><dd>Fractions, dates and scientific formats are shown as plain numbers. The list of things to check says so.</dd>
+                </dl>
+                <details class="rare"><summary>Rare cases</summary>
+                  <ul>
+                    <li>Each chart uses one text size.</li>
+                    <li>Bars on a second value axis stand beside the others instead of over them. If the deck hides that axis, its series share the first scale.</li>
+                    <li>A second category axis is not drawn. Its names are in <strong>View data</strong>.</li>
+                    <li>Of categories with several levels, the chart shows the innermost one and the table shows all.</li>
+                    <li>Axis combinations that cannot be read reliably, and charts too small for their text, become a table.</li>
+                    <li>Axes shown in thousands or millions are written out in full.</li>
+                  </ul>
+                </details>
+              </td>
+              <td><a class="see" href="demo/sample-deck.html?slide=3" data-show-slide="3" data-t="see-3">See slide 3<span class="sr-only"> of the sample deck</span></a></td>
             </tr>
             <tr>
-              <th scope="row">Tables</th>
-              <td>Merged cells, header and total rows, banding, borders and cell colours.</td>
-              <td>PowerPoint keeps some built-in table styles outside the file. Those tables arrive without their colours.</td>
-              <td><a class="see" href="demo/sample-deck.html?slide=4" data-show-slide="4">See slide 4<span class="sr-only"> of the sample deck</span></a></td>
+              <th scope="row" data-t="tables">Tables</th>
+              <td data-t="tables-page">Merged cells, header and total rows, banding, borders and cell colours.</td>
+              <td data-t="tables-limits">PowerPoint keeps some built-in table styles outside the file. Those tables arrive without their colours.</td>
+              <td><a class="see" href="demo/sample-deck.html?slide=4" data-show-slide="4" data-t="see-4">See slide 4<span class="sr-only"> of the sample deck</span></a></td>
             </tr>
             <tr>
-              <th scope="row">Shapes</th>
-              <td>Arrows, flowchart blocks, callouts, connectors and freeform outlines as sharp SVG.</td>
-              <td>Rare presets are drawn as rectangles. Pattern fills, fills shared by a group and outlines defined by formulas are not reproduced. The report names them.</td>
-              <td><a class="see" href="demo/sample-deck.html?slide=5" data-show-slide="5">See slide 5<span class="sr-only"> of the sample deck</span></a></td>
+              <th scope="row" data-t="shapes">Shapes</th>
+              <td data-t="shapes-page">Arrows, flowchart blocks, callouts, connectors and freeform outlines as sharp SVG.</td>
+              <td data-t="shapes-limits">Rare presets are drawn as rectangles. Pattern fills, fills shared by a group and outlines defined by formulas are not reproduced. The report names them.</td>
+              <td><a class="see" href="demo/sample-deck.html?slide=5" data-show-slide="5" data-t="see-5">See slide 5<span class="sr-only"> of the sample deck</span></a></td>
             </tr>
             <tr>
-              <th scope="row">Animations</th>
-              <td>Entrance effects play in the original order when the slide opens.</td>
-              <td>They run on their own instead of waiting for clicks. Exit, emphasis and path effects are skipped.</td>
-              <td><a class="see" href="demo/sample-deck.html?slide=5" data-show-slide="5">See slide 5<span class="sr-only"> of the sample deck</span></a></td>
+              <th scope="row" data-t="animations">Animations</th>
+              <td data-t="animations-page">Entrance effects play in the original order when the slide opens.</td>
+              <td data-t="animations-limits">They run on their own instead of waiting for clicks. Exit, emphasis and path effects are skipped.</td>
+              <td><a class="see" href="demo/sample-deck.html?slide=5" data-show-slide="5" data-t="see-5">See slide 5<span class="sr-only"> of the sample deck</span></a></td>
             </tr>
             <tr>
-              <th scope="row">Links</th>
-              <td>Web links, and links that jump to another slide in the deck.</td>
-              <td>Links that run a program or open a local file are removed.</td>
-              <td><a class="see" href="demo/sample-deck.html?slide=6" data-show-slide="6">See slide 6<span class="sr-only"> of the sample deck</span></a></td>
+              <th scope="row" data-t="links">Links</th>
+              <td data-t="links-page">Web links, and links that jump to another slide in the deck.</td>
+              <td data-t="links-limits">Links that run a program or open a local file are removed.</td>
+              <td><a class="see" href="demo/sample-deck.html?slide=6" data-show-slide="6" data-t="see-6">See slide 6<span class="sr-only"> of the sample deck</span></a></td>
             </tr>
             <tr>
-              <th scope="row">Pictures and media</th>
-              <td>Pictures keep their original resolution and cropping. Video and audio get playback controls.</td>
-              <td>WMF, EMF and TIFF pictures do not work in browsers. The report lists them so you can replace them.</td>
+              <th scope="row" data-t="media">Pictures and media</th>
+              <td data-t="media-page">Pictures keep their original resolution and cropping. Video and audio get playback controls.</td>
+              <td data-t="media-limits">WMF, EMF and TIFF pictures do not work in browsers. The report lists them so you can replace them.</td>
               <td></td>
             </tr>
             <tr>
-              <th scope="row">SmartArt</th>
-              <td>The diagram as PowerPoint last drew it, as shapes and text.</td>
-              <td>If the deck does not store that drawing, you get the text as a list.</td>
+              <th scope="row" data-t="smartart">SmartArt</th>
+              <td data-t="smartart-page">The diagram as PowerPoint last drew it, as shapes and text.</td>
+              <td data-t="smartart-limits">If the deck does not store that drawing, you get the text as a list.</td>
               <td></td>
             </tr>
           </tbody>
         </table>
-        <p class="left-out" id="fidelity">Speaker notes, comments, slide transitions and macros are left out. Old .ppt files and password-protected decks need to be saved again as .pptx first.</p>
+        <p class="left-out" id="fidelity" data-t="left-out">Speaker notes, comments, slide transitions and macros are left out. Old .ppt files and password-protected decks need to be saved again as .pptx first.</p>
       </div>
     </section>
 
@@ -183,19 +219,19 @@
       <div class="container split">
         <div>
           <div class="section-head">
-            <h2 id="quickstart-title">Convert from the command line</h2>
-            <p>The same converter, for scripts and folders of decks. It needs Python 3.7 or newer, not PowerPoint.</p>
+            <h2 id="quickstart-title" data-t="command-title">For developers: the command line</h2>
+            <p data-t="command-text">You do not need this to convert a deck on this page. It is the same converter for scripts and folders of decks, and needs Python 3.7 or newer, not PowerPoint.</p>
           </div>
           <dl class="options">
-            <dt>--single-file</dt><dd>Also writes one HTML file with everything inside it, ready to email.</dd>
-            <dt>--skip-hidden</dt><dd>Leaves out slides that are hidden in PowerPoint.</dd>
+            <dt>--single-file</dt><dd data-t="option-single">Also writes one HTML file with everything inside it, ready to email.</dd>
+            <dt>--skip-hidden</dt><dd data-t="option-hidden">Leaves out slides that are hidden in PowerPoint.</dd>
           </dl>
         </div>
         <div class="code-stack">
           <div class="code-card">
             <div class="code-head">
-              <h3>Install</h3>
-              <button class="copy-btn" type="button" data-copy aria-label="Copy: install commands"><span class="copy-label" aria-live="polite">Copy</span></button>
+              <h3 data-t="install">Install</h3>
+              <button class="copy-btn" type="button" data-copy><span class="copy-label" aria-live="polite" data-t="copy">Copy</span></button>
             </div>
             <pre tabindex="0" aria-label="install commands"><code>git clone https://github.com/cskwork/pptx-to-html-updated.git
 cd pptx-to-html-updated
@@ -203,33 +239,33 @@ pip install -r requirements.txt</code></pre>
           </div>
           <div class="code-card">
             <div class="code-head">
-              <h3>Convert a deck</h3>
-              <button class="copy-btn" type="button" data-copy aria-label="Copy: convert command"><span class="copy-label" aria-live="polite">Copy</span></button>
+              <h3 data-t="convert-one">Convert a deck</h3>
+              <button class="copy-btn" type="button" data-copy><span class="copy-label" aria-live="polite" data-t="copy">Copy</span></button>
             </div>
             <pre tabindex="0" aria-label="convert command"><code>python scripts/convert_pptx_to_html_v2.py presentation.pptx output/</code></pre>
           </div>
           <div class="code-card">
             <div class="code-head">
-              <h3>Convert a folder</h3>
-              <button class="copy-btn" type="button" data-copy aria-label="Copy: folder command"><span class="copy-label" aria-live="polite">Copy</span></button>
+              <h3 data-t="convert-folder">Convert a folder</h3>
+              <button class="copy-btn" type="button" data-copy><span class="copy-label" aria-live="polite" data-t="copy">Copy</span></button>
             </div>
             <pre tabindex="0" aria-label="folder command"><code>for deck in decks/*.pptx; do
   python scripts/convert_pptx_to_html_v2.py &quot;$deck&quot; &quot;output/$(basename &quot;$deck&quot; .pptx)&quot; --single-file
 done</code></pre>
           </div>
-          <p class="fine">Open <code>output/presentation.html</code> in any browser. The folder also holds a report of what was converted.</p>
+          <p class="fine" data-t="command-result">Open <code>output/presentation.html</code> in any browser. The folder also holds a report of what was converted.</p>
         </div>
       </div>
     </section>
 
     <section id="docs" class="section" aria-labelledby="docs-title">
       <div class="container">
-        <div class="section-head"><h2 id="docs-title">Documentation</h2></div>
+        <div class="section-head"><h2 id="docs-title" data-t="docs-title">Documentation</h2></div>
         <ul class="docs-list">
-          <li><a href="https://github.com/cskwork/pptx-to-html-updated#readme" target="_blank" rel="noopener"><strong>README</strong><span>Setup, options, output files and troubleshooting</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a></li>
-          <li><a href="https://github.com/cskwork/pptx-to-html-updated/blob/main/docs/architecture.md" target="_blank" rel="noopener"><strong>Architecture</strong><span>How a slide travels from OOXML to HTML (Korean)</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a></li>
-          <li><a href="https://github.com/cskwork/pptx-to-html-updated/blob/main/SKILL.md" target="_blank" rel="noopener"><strong>Agent skill</strong><span>Lets Claude Code and similar agents convert decks for you</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a></li>
-          <li><a href="https://github.com/cskwork/pptx-to-html-updated/blob/main/docs/changelog.md" target="_blank" rel="noopener"><strong>Changelog</strong><span>What changed in each version</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a></li>
+          <li><a href="https://github.com/cskwork/pptx-to-html-updated#readme" target="_blank" rel="noopener"><strong>README</strong><span data-t="docs-readme">Setup, options, output files and troubleshooting</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a></li>
+          <li><a href="https://github.com/cskwork/pptx-to-html-updated/blob/main/docs/architecture.md" target="_blank" rel="noopener"><strong>Architecture</strong><span data-t="docs-architecture">How a slide travels from OOXML to HTML (Korean)</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a></li>
+          <li><a href="https://github.com/cskwork/pptx-to-html-updated/blob/main/SKILL.md" target="_blank" rel="noopener"><strong>Agent skill</strong><span data-t="docs-skill">Lets Claude Code and similar agents convert decks for you</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a></li>
+          <li><a href="https://github.com/cskwork/pptx-to-html-updated/blob/main/docs/changelog.md" target="_blank" rel="noopener"><strong>Changelog</strong><span data-t="docs-changelog">What changed in each version</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a></li>
         </ul>
       </div>
     </section>
@@ -238,7 +274,7 @@ done</code></pre>
   <footer class="site-footer">
     <div class="container footer-inner">
       <span>PPTX to HTML</span>
-      <a href="https://github.com/cskwork/pptx-to-html-updated/issues" target="_blank" rel="noopener">Report a deck that converts badly</a>
+      <a href="https://github.com/cskwork/pptx-to-html-updated/issues" target="_blank" rel="noopener" data-t="report">Report a deck that converts badly</a>
     </div>
   </footer>
 </body>

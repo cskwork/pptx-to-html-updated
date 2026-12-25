@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- The site and the slide viewer are in Korean or English, following the browser. A button on the site switches the language.
+- Charts keep the number format of the deck: currency signs, units, decimals and formats for negative numbers. A format that cannot be kept is reported with its slide.
+- Stock, surface and pie-of-pie charts are shown as a table of their numbers instead of an empty space.
+- Viewer: a chart button (`D`) that is always visible. On small screens it draws the charts of the slide again at a readable size, above their numbers. Full screen works on iPhone and turns wide slides sideways on a phone held upright.
+- The ZIP from the web version has an `index.html`, so an uploaded folder opens at its own address. The site explains which download to choose and how to get a link that others can open.
+
+### Fixed
+- Percentages were rounded without a word: 3.98% appeared as 4% in labels and tooltips. Tooltips and tables now show every decimal, also when a label is rounded.
+- After a conversion, the arrow keys change slides at once, the result scrolls into view, and **Result** and **Sample** switch without losing either.
+- The list of things to check uses plain words, and each line opens its slide.
+
 ## [Phase 2.1.0] - 2026-12-23
 
 ### Added

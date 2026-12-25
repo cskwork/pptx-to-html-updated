@@ -121,6 +121,8 @@ scripts/
 ├── viewer/                        # Viewer CSS and JS, vendored Chart.js
 ├── theme.py, placeholders.py, text_styles.py   # Inheritance rules
 ├── package_paths.py, links.py     # Path and link rules
+├── number_format.py               # Excel number formats → sections used by the table and the viewer
+├── messages.py                    # Every message for the user, with its Korean version
 ├── logger.py                      # Logging system with statistics
 ├── chart_extractor.py             # Chart → Chart.js conversion
 ├── shape_geometry.py              # DrawingML → SVG path conversion
@@ -134,6 +136,7 @@ tools/
 
 docs/
 ├── index.html, styles.css, app.js   # Project site
+├── language.js, strings.js        # Page language; Korean text and run-time messages
 ├── converter.js, convert-worker.js, preview.html   # Web converter
 ├── architecture.md                # Detailed technical architecture (Korean)
 ├── changelog.md                   # Version history
@@ -207,13 +210,14 @@ PowerPoint uses multiple color systems:
 
 ### 5. Chart.js Integration
 
-`ChartExtractor` writes the Chart.js config into `<canvas data-chart-config>`. `viewer/viewer.js` calls `drawChart()` when the slide first opens, shows the same data as a table if that returns null or fails, and adds a **View data** button to each chart. Anything the drawing shortens or leaves out must be in that table; axis titles carry the units and are listed under its caption (`axis_titles()`). `drawChart()` is in `viewer/chart_labels.js`; `bundle.py` puts it in front of `viewer.js`. Its rules, in order: numbers are whole or left out; the plot keeps at least 35% of the canvas; Chart.js places axis names and the legend, long ones end in `…`; value labels are drawn on the finished plot and never change it. Each chart group is read through its own axes (`_axes()`). The main pair is the one whose category axis is not deleted, otherwise the first pair in `c:plotArea`; group order never decides it (`_main_group()`). A second value axis that the deck shows is `y1`, or `x1` at the top when the bars are horizontal; a deleted one shares the main scale. Do not add special cases for other combinations: `_has_unclear_axes()` turns them into a table and a warning. Do not add layout loops that try to show every label. `tests/test_chart_labels.py` runs it with the vendored Chart.js and needs Node.js (skipped without it).
+`ChartExtractor` writes the Chart.js config into `<canvas data-chart-config>`. `viewer/viewer.js` calls `drawChart()` when the slide first opens, shows the same data as a table if that returns null or fails, and adds a **View data** button to each chart. Anything the drawing shortens or leaves out must be in that table; axis titles carry the units and are listed under its caption (`axis_titles()`). `drawChart()` is in `viewer/chart_labels.js`; `bundle.py` puts it in front of `viewer.js`. Numbers follow the deck's format through `number_format.py` (tables) and `showNumber()` (drawing); `tests/test_number_format.py` keeps the two alike. Its rules, in order: numbers are whole or left out; the plot keeps at least 35% of the canvas; Chart.js places axis names and the legend, long ones end in `…`; value labels are drawn on the finished plot and never change it. Each chart group is read through its own axes (`_axes()`). The main pair is the one whose category axis is not deleted, otherwise the first pair in `c:plotArea`; group order never decides it (`_main_group()`). A second value axis that the deck shows is `y1`, or `x1` at the top when the bars are horizontal; a deleted one shares the main scale. Do not add special cases for other combinations: `_has_unclear_axes()` turns them into a table and a warning. Do not add layout loops that try to show every label. `tests/test_chart_labels.py` runs it with the vendored Chart.js and needs Node.js (skipped without it).
 
 **Supported chart types:**
 - Bar (2D/3D) → `barChart`
 - Line (2D/3D) → `lineChart`
 - Pie/Doughnut → `pieChart`, `doughnutChart`
 - Area, Scatter, Radar, Bubble
+- Stock, Surface, Pie-of-pie → table only (`_table_config()`)
 
 ## Phase 2 Features (Current Implementation)
 
@@ -254,7 +258,7 @@ PowerPoint uses multiple color systems:
 self.logger.info("Processing slide 5...")
 
 # WARNING: Feature failed, conversion continues
-self.logger.warning("Chart extraction failed", exception=e)
+self.logger.warning('{name} may not play in browsers. MP4 or MP3 is safest.', name=name)
 
 # ERROR: Element processing failed, slide continues
 self.logger.error("Shape processing error", exception=e)
@@ -262,6 +266,8 @@ self.logger.error("Shape processing error", exception=e)
 # CRITICAL: Conversion must stop
 self.logger.critical("PPTX file corrupted")
 ```
+
+Messages are English templates with `{name}` values, never f-strings. Add the Korean version to `messages.py`; `tests/test_messages.py` checks it. Text on the site has a `data-t` key in `index.html` and its Korean version in `docs/strings.js`.
 
 ### Code Style Notes
 

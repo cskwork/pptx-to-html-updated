@@ -29,12 +29,36 @@ const drawChart = (() => {
 
     /* ---------- 내용 ---------- */
 
-    // 소수 둘째 자리까지 쓴다. 1보다 작은 수는 0으로 뭉개지지 않게 유효 숫자 세 자리를 남긴다
-    function number(value, isPercent) {
-        const shown = isPercent ? value * 100 : value;
-        const digits = shown && Math.abs(shown) < 1 ? { maximumSignificantDigits: 3 } : { maximumFractionDigits: isPercent ? 1 : 2 };
-        return new Intl.NumberFormat(undefined, isPercent ? { style: 'percent', ...digits } : digits).format(value);
+    const EXACT_DIGITS = 10;
+    const PLAIN = { before: '', after: '', scale: 1, min: 0, max: EXACT_DIGITS, whole: 1, group: true };
+
+    // 덱의 표시 형식(number_format.py가 만든 구역 목록)대로 숫자를 쓴다. 형식이 없으면 소수를 줄이지 않는다.
+    // exact이면 형식의 자릿수보다 자세한 소수도 남긴다. 툴팁과 축은 반올림한 값을 정확한 값처럼 보이지 않게 한다
+    function showNumber(value, sections, exact) {
+        const formats = sections && sections.length ? sections : [PLAIN];
+        let section = formats[0];
+        let sign = value < 0 ? '-' : '';
+        if (value < 0 && formats.length > 1) {
+            [, section] = formats;
+            sign = '';
+        } else if (value === 0 && formats.length > 2) {
+            [, , section] = formats;
+        }
+        const { before, after, scale, min, max, whole, group } = section;
+        if (max === undefined) return before + after || !exact ? before + after : showNumber(value, null);
+        const number = Number(Math.abs(value * scale).toPrecision(15));
+        const wholeDigits = number ? Math.floor(Math.log10(number)) + 1 : 1;
+        const room = clamp(EXACT_DIGITS - wholeDigits, 0, 20);
+        const digits = new Intl.NumberFormat(undefined, {
+            useGrouping: group, minimumIntegerDigits: Math.max(1, whole),
+            minimumFractionDigits: min, maximumFractionDigits: Math.max(min, exact || section === PLAIN ? room : max)
+        }).format(number);
+        return `${sign}${before}${!exact && whole === 0 ? digits.replace(/^0(?=\D|$)/, '') : digits}${after}`;
     }
+
+    // 전체에서 차지하는 비율. 덱이 정한 형식이 없으면 소수 첫째 자리까지 쓴다
+    const showShare = (value, sections) => (sections && sections.length ? showNumber(value, sections)
+        : new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 }).format(value));
 
     // 점 하나가 덱에서 가진 값과, 그 점에 정해진 레이블
     function read(dataset, index) {
@@ -46,30 +70,32 @@ const drawChart = (() => {
             point,
             value: point ? point.y : raw,
             total: values.reduce((sum, value) => sum + (Number(value) || 0), 0),
-            label: (labels.points || {})[point ? point.index : index] || labels
+            label: { format: labels.format, shareFormat: labels.shareFormat, ...((labels.points || {})[point ? point.index : index] || labels) },
+            source: (dataset.pointFormats || {})[point ? point.index : index] || dataset.format
         };
     }
 
     function labelText(chart, dataset, index) {
-        const { point, value, total, label } = read(dataset, index);
+        const { point, value, total, label, source } = read(dataset, index);
         const parts = {
             series: () => dataset.label,
-            category: () => (point ? number(point.x) : chart.data.labels[index]),
-            value: () => number(value, label.percent),
-            share: () => number(total ? value / total : 0, true),
-            size: () => number(point ? point.size : 0)
+            category: () => (point ? showNumber(point.x, dataset.xFormat) : chart.data.labels[index]),
+            value: () => showNumber(value, label.format || source),
+            share: () => showShare(total ? value / total : 0, label.shareFormat),
+            size: () => showNumber(point ? point.size : 0, dataset.sizeFormat)
         };
         return label.text || label.parts.map(part => parts[part]()).join(label.separator || (isRound(chart) ? '\n' : ', '));
     }
 
     // 툴팁에는 빠졌을 수 있는 내용(직접 쓴 레이블, 비율, 거품 크기)까지 쓴다
     function tooltipLines({ chart, dataset, dataIndex }) {
-        const { point, value, total, label } = read(dataset, dataIndex);
+        const { point, value, total, label, source } = read(dataset, dataIndex);
         const { scales = {}, indexAxis } = chart.config.options;
         const axis = scales[indexAxis === 'y' && !point ? dataset.xAxisID || 'x' : dataset.yAxisID || 'y'];
-        let text = number(value, label.percent || (!dataset.values && axis?.ticks?.format?.style === 'percent'));
-        if (point) text = `(${number(point.x)}, ${text})${point.size === undefined ? '' : `, size ${number(point.size)}`}`;
-        if (isRound(chart) && total) text += ` (${number(value / total, true)})`;
+        const formats = [source, label.format, !dataset.values && axis?.ticks?.numberFormat];
+        let text = showNumber(value, formats.find(format => format && format.length), true);
+        if (point) text = `(${showNumber(point.x, dataset.xFormat, true)}, ${text})${point.size === undefined ? '' : `, size ${showNumber(point.size, dataset.sizeFormat, true)}`}`;
+        if (isRound(chart) && total) text += ` (${showShare(value / total)})`;
         const lines = `${dataset.label}: ${text}${label.text ? `\n${label.text}` : ''}`;
         return wrap(chart.ctx, lines, fontOf(RETRY_SIZE), chart.width * 0.7).lines;
     }
@@ -187,8 +213,8 @@ const drawChart = (() => {
             }
         };
         Object.values(options.scales || {}).forEach(scale => {
-            // 백분율 축은 0%, 10%처럼 필요한 자릿수만 쓴다
-            if (scale.ticks.format?.style === 'percent') scale.ticks.callback = tick => number(tick, true);
+            const { numberFormat } = scale.ticks;
+            if (numberFormat) scale.ticks.callback = tick => showNumber(tick, numberFormat, true);
             // Chart.js는 세로축과 범례에 폭을 똑같이 나눠 주고, 넘치는 숫자의 앞을 자른다
             scale.beforeFit = axis => {
                 if (!axis.isHorizontal()) axis.maxWidth = Math.max(axis.maxWidth, chart.width * 0.6);
@@ -563,9 +589,10 @@ const drawChart = (() => {
 
     // 차트를 그린다. 그림 영역이 너무 작아지면 글자를 줄여 한 번 더 그리고, 그래도 작으면 null이다
     // 축의 뜻이 분명하지 않은 차트는 그리지 않는다. 변환기가 tableOnly로 정한다
-    return (canvas, config) => {
+    // maxSize는 덱의 크기가 아닌 캔버스에 그릴 때 글자의 최대 크기다
+    return (canvas, config, maxSize = Infinity) => {
         if (config.tableOnly) return null;
-        for (const size of [Infinity, RETRY_SIZE]) {
+        for (const size of [maxSize, Math.min(maxSize, RETRY_SIZE)]) {
             const attempt = JSON.parse(JSON.stringify(config));
             limitText(attempt.options, size);
             const chart = new Chart(canvas, { ...attempt, plugins: [plugin] });
@@ -587,14 +614,45 @@ const drawChart = (() => {
     const prevButton = byId('prev');
     const nextButton = byId('next');
     const overviewButton = byId('overview');
+    const chartsButton = byId('charts');
     const fullscreenButton = byId('fullscreen');
     const slideWidth = Number(stage.dataset.width);
     const slideHeight = Number(stage.dataset.height);
     const last = slides.length - 1;
     const THUMB_WIDTH = 260;
     const SWIPE_DISTANCE = 48;
-    const IDLE_DELAY = 2200;
+    const IDLE_DELAY = 2600;
+    const READABLE_TEXT = 10;      // 이보다 작게 보이는 차트 글자는 휴대폰에서 읽기 어렵다 (px)
+    const SMALL_FRAME = 480;       // 이보다 좁은 틀 안에서는 큰 화면을 부탁한다 (px)
+    const embedded = window.parent !== window;
     let current = 0;
+
+    /* ---------- 화면의 언어: 주소의 ?lang=, 없으면 브라우저의 언어 ---------- */
+    const KOREAN = {
+        'Slides': '슬라이드', 'Previous slide': '이전 슬라이드', 'Next slide': '다음 슬라이드', 'All slides': '모든 슬라이드',
+        'Full screen': '크게 보기', 'Exit full screen': '크게 보기 끝내기', 'Chart data': '차트 자세히 보기', 'Chart': '차트',
+        'Left arrow': '왼쪽 화살표', 'Right arrow': '오른쪽 화살표', 'View data': '데이터 보기', 'Close': '닫기'
+    };
+    const isKorean = (new URLSearchParams(window.location.search).get('lang') || navigator.language || '').toLowerCase().startsWith('ko');
+    const say = text => (isKorean && KOREAN[text]) || text;
+    const slideName = slide => (isKorean ? slide.getAttribute('aria-label').replace(/^Slide (\d+)/, '$1번 슬라이드') : slide.getAttribute('aria-label'));
+
+    function nameButton(button, label, shortcut) {
+        button.setAttribute('aria-label', say(label));
+        button.title = `${say(label)} (${say(shortcut)})`;
+    }
+
+    function translateControls() {
+        const controls = document.querySelector('.controls');
+        controls.lang = isKorean ? 'ko' : 'en';
+        controls.setAttribute('aria-label', say('Slides'));
+        nameButton(prevButton, 'Previous slide', 'Left arrow');
+        nameButton(nextButton, 'Next slide', 'Right arrow');
+        nameButton(overviewButton, 'All slides', 'O');
+        nameButton(chartsButton, 'Chart data', 'D');
+        nameButton(fullscreenButton, 'Full screen', 'F');
+        chartsButton.insertAdjacentHTML('beforeend', `<span>${say('Chart')}</span>`);
+    }
 
     /* ---------- 파일 하나로 저장한 덱의 그림과 미디어 연결 ---------- */
     function connectEmbeddedFiles() {
@@ -612,26 +670,81 @@ const drawChart = (() => {
     /* ---------- 차트 ---------- */
     const dataDialog = document.createElement('dialog');
     dataDialog.className = 'chart-dialog';
-    dataDialog.innerHTML = '<div class="chart-panel" tabindex="0" role="region" aria-label="Chart data"></div>'
-        + '<form method="dialog"><button>Close</button></form>';
+    dataDialog.tabIndex = -1;
+    dataDialog.lang = isKorean ? 'ko' : 'en';
+    dataDialog.innerHTML = `<div class="chart-panel" tabindex="0" role="region" aria-label="${say('Chart data')}"></div>`
+        + `<form method="dialog"><button>${say('Close')}</button></form>`;
     document.body.appendChild(dataDialog);
     // 표 밖의 어두운 바탕을 눌러도 닫힌다
     dataDialog.addEventListener('click', event => { if (event.target === dataDialog) dataDialog.close(); });
+
+    const dataPanel = dataDialog.firstElementChild;
+    const charts = new Map();  // 차트의 자리 → { config, table }. 그림으로 그리지 못한 차트는 config가 null이다
+    let opened = [];
+
+    const isLight = color => [0.299, 0.587, 0.114].reduce(
+        (sum, weight, index) => sum + weight * parseInt(color.slice(1 + index * 2, 3 + index * 2), 16), 0) > 140;
+
+    // 화면에서 차트의 글자가 읽기 어려울 만큼 작으면 대화 상자의 폭에 맞춰 다시 그린다
+    function enlarged({ config }) {
+        const scale = parseFloat(stage.style.getPropertyValue('--stage-scale'));
+        if (!config || config.options.plugins.legend.labels.font.size * scale >= READABLE_TEXT) return null;
+        const canvas = document.createElement('canvas');
+        canvas.width = dataPanel.clientWidth - 16;
+        canvas.height = Math.min(420, Math.max(260, canvas.width * 0.8));
+        canvas.setAttribute('role', 'img');
+        canvas.setAttribute('aria-label', config.options.plugins.title.text || say('Chart'));
+        // 어두운 슬라이드의 차트는 글자가 밝다
+        canvas.classList.toggle('on-dark', isLight(config.options.color));
+        dataPanel.appendChild(canvas);
+        const copy = JSON.parse(JSON.stringify(config));
+        copy.options.animation = false;
+        const chart = drawChart(canvas, copy, 13);
+        if (!chart) canvas.remove();
+        return chart;
+    }
+
+    let drawnLarge = [];
+    function fillDialog() {
+        drawnLarge.forEach(chart => chart.destroy());
+        dataPanel.replaceChildren();
+        drawnLarge = opened.map(holder => {
+            const large = enlarged(charts.get(holder));
+            dataPanel.appendChild(charts.get(holder).table.cloneNode(true));
+            return large;
+        }).filter(Boolean);
+    }
+
+    function openCharts(holders) {
+        opened = holders;
+        askForRoom();
+        dataDialog.showModal();
+        dataDialog.focus();
+        fillDialog();
+        dataPanel.scrollTop = 0;
+    }
+    dataDialog.addEventListener('close', () => {
+        opened = [];
+        askForRoom();
+    });
 
     // 차트에 다 쓰지 못한 이름과 숫자까지 표로 볼 수 있게 한다
     function addDataButton(holder, table) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'chart-data-button';
-        button.textContent = 'View data';
+        button.textContent = say('View data');
         button.setAttribute('aria-haspopup', 'dialog');
-        button.setAttribute('aria-label', `View data: ${table.caption.firstElementChild.textContent}`);
+        button.setAttribute('aria-label', `${say('View data')}: ${table.caption.firstElementChild.textContent}`);
         button.addEventListener('click', event => {
             event.stopPropagation();
-            dataDialog.firstElementChild.replaceChildren(table.cloneNode(true));
-            dataDialog.showModal();
+            openCharts([holder]);
         });
         holder.appendChild(button);
+        // 손가락으로 쓰는 화면에는 가리키기가 없으므로 차트를 눌러 연다
+        holder.addEventListener('click', event => {
+            if (window.matchMedia('(hover: none)').matches && !event.target.closest('a')) openCharts([holder]);
+        });
     }
 
     function drawCharts(scope, animate) {
@@ -640,8 +753,10 @@ const drawChart = (() => {
             const table = canvas.querySelector('table');
             const holder = canvas.parentElement;
             let chart = null;
+            let config = null;
             try {
-                const config = JSON.parse(canvas.dataset.chartConfig);
+                config = JSON.parse(canvas.dataset.chartConfig);
+                charts.set(holder, { config: JSON.parse(canvas.dataset.chartConfig), table });
                 if (!animate) config.options.animation = false;
                 // 화면에 맞춰 늘어난 크기가 아니라 덱의 크기로 그려야 어느 화면에서나 배치가 같다
                 canvas.width = parseFloat(holder.style.width);
@@ -651,6 +766,7 @@ const drawChart = (() => {
                 console.error('Chart could not be drawn', error);
             }
             if (!chart) {
+                charts.set(holder, { config: config && !config.tableOnly ? config : null, table });
                 // 차트를 그릴 수 없거나 그림이 들어갈 자리가 없으면 같은 데이터를 표로 보여 준다
                 const panel = document.createElement('div');
                 panel.className = 'chart-panel';
@@ -686,6 +802,7 @@ const drawChart = (() => {
         slides.forEach((slide, i) => slide.classList.toggle('active', i === current));
         prevButton.disabled = current === 0;
         nextButton.disabled = current === last;
+        chartsButton.hidden = !slides[current].querySelector('.chart-element');
         byId('counter').textContent = `${current + 1} / ${slides.length}`;
         byId('progress').style.width = `${((current + 1) / slides.length) * 100}%`;
         drawCharts(slides[current], !window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -698,11 +815,18 @@ const drawChart = (() => {
     }
 
     /* ---------- 크기 ---------- */
+    const TURN_WIDTH = 700;
+    let isBig = false;
+
     function fit() {
+        const portrait = window.innerWidth < window.innerHeight;
+        // 가로 슬라이드를 세로 화면에서 크게 볼 때는 옆으로 눕힌다. 휴대폰을 돌리면 화면을 채운다
+        root.classList.toggle('turned', isBig && portrait && window.innerWidth <= TURN_WIDTH && slideWidth > slideHeight);
         const scale = Math.min(wrapper.clientWidth / slideWidth, wrapper.clientHeight / slideHeight);
         stage.style.setProperty('--stage-scale', scale);
         const thumb = Math.min(THUMB_WIDTH, (window.innerWidth - 48) / 2) / slideWidth;
         root.style.setProperty('--thumb-scale', thumb);
+        if (dataDialog.open) fillDialog();
     }
 
     /* ---------- 모든 슬라이드 보기 ---------- */
@@ -710,7 +834,7 @@ const drawChart = (() => {
         const pick = document.createElement('button');
         pick.type = 'button';
         pick.className = 'slide-pick';
-        pick.setAttribute('aria-label', `Go to ${slide.getAttribute('aria-label')}`);
+        pick.setAttribute('aria-label', slideName(slide));
         pick.innerHTML = `<span>${index + 1}</span>`;
         pick.addEventListener('click', () => {
             showAll(false);
@@ -739,34 +863,56 @@ const drawChart = (() => {
 
     const isOverview = () => root.classList.contains('show-all');
 
-    /* ---------- 전체 화면 ---------- */
+    /* ---------- 크게 보기 ---------- */
+    // 다른 페이지의 작은 틀 안에 있으면, 큰 화면이 필요한 동안 그 페이지에 틀을 넓혀 달라고 부탁한다
+    let hasRoom = false;
+    function askForRoom() {
+        const wanted = !document.fullscreenElement && (isBig || (dataDialog.open || opened.length > 0) && (hasRoom || window.innerWidth < SMALL_FRAME));
+        if (!embedded || wanted === hasRoom) return;
+        hasRoom = wanted;
+        window.parent.postMessage({ pptxExpand: wanted }, '*');
+    }
+
+    function setBig(on) {
+        isBig = on;
+        root.classList.toggle('big', on);
+        fullscreenButton.querySelector('path').setAttribute('d', on ? 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5' : 'M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5');
+        nameButton(fullscreenButton, on ? 'Exit full screen' : 'Full screen', 'F');
+        askForRoom();
+        fit();
+        wake();
+    }
+
+    // 아이폰에는 전체 화면 기능이 없으므로 페이지 안에서 크게 보여 준다
     function toggleFullscreen() {
         if (document.fullscreenElement) document.exitFullscreen();
-        else root.requestFullscreen().catch(() => { fullscreenButton.disabled = true; });
+        else if (isBig) setBig(false);
+        else if (document.fullscreenEnabled && root.requestFullscreen) root.requestFullscreen().catch(() => setBig(true));
+        else setBig(true);
     }
 
     let idleTimer = 0;
     function wake() {
         root.classList.remove('idle');
         window.clearTimeout(idleTimer);
-        if (document.fullscreenElement) idleTimer = window.setTimeout(() => root.classList.add('idle'), IDLE_DELAY);
+        if (isBig) idleTimer = window.setTimeout(() => root.classList.add('idle'), IDLE_DELAY);
     }
 
     /* ---------- 입력 ---------- */
     prevButton.addEventListener('click', () => goTo(current - 1));
     nextButton.addEventListener('click', () => goTo(current + 1));
     overviewButton.addEventListener('click', () => showAll(!isOverview()));
-    fullscreenButton.hidden = !document.fullscreenEnabled;
+    chartsButton.addEventListener('click', () => openCharts(Array.from(slides[current].querySelectorAll('.chart-element'))));
     fullscreenButton.addEventListener('click', toggleFullscreen);
     ['pointermove', 'pointerdown', 'keydown'].forEach(name => document.addEventListener(name, wake));
-    document.addEventListener('fullscreenchange', wake);
+    document.addEventListener('fullscreenchange', () => setBig(Boolean(document.fullscreenElement)));
 
     const keys = {
         ArrowRight: () => goTo(current + 1), PageDown: () => goTo(current + 1),
         ArrowDown: () => goTo(current + 1), ' ': () => goTo(current + 1),
         ArrowLeft: () => goTo(current - 1), PageUp: () => goTo(current - 1), ArrowUp: () => goTo(current - 1),
         Home: () => goTo(0), End: () => goTo(last),
-        o: () => showAll(true), f: toggleFullscreen
+        o: () => showAll(true), f: toggleFullscreen, d: () => { if (!chartsButton.hidden) chartsButton.click(); }
     };
     document.addEventListener('keydown', event => {
         if (event.ctrlKey || event.metaKey || event.altKey || dataDialog.open) return;
@@ -774,6 +920,7 @@ const drawChart = (() => {
             if (event.key === 'Escape' || event.key.toLowerCase() === 'o') showAll(false);
             return;
         }
+        if (event.key === 'Escape' && isBig) toggleFullscreen();
         // 재생 막대와 단추, 링크의 원래 키 동작을 빼앗지 않는다
         if (event.target.closest('video, audio')) return;
         if (event.key === ' ' && event.target.closest('button, a')) return;
@@ -790,8 +937,9 @@ const drawChart = (() => {
     wrapper.addEventListener('touchend', event => {
         const zoomed = window.visualViewport && window.visualViewport.scale > 1.05;
         if (!touch || isOverview() || zoomed || dataDialog.open || event.target.closest('video, audio')) return;
-        const dx = event.changedTouches[0].clientX - touch.clientX;
-        const dy = event.changedTouches[0].clientY - touch.clientY;
+        let dx = event.changedTouches[0].clientX - touch.clientX;
+        let dy = event.changedTouches[0].clientY - touch.clientY;
+        if (root.classList.contains('turned')) [dx, dy] = [dy, -dx];
         if (Math.abs(dx) > SWIPE_DISTANCE && Math.abs(dx) > Math.abs(dy) * 1.5) goTo(current + (dx < 0 ? 1 : -1));
     });
 
@@ -800,6 +948,13 @@ const drawChart = (() => {
         if (!link) return;
         event.preventDefault();
         goTo(Number(link.dataset.goto) - 1);
+    });
+
+    // 이 덱을 틀에 넣은 페이지는 { pptxSlide: 3 }이나 { pptxStep: 1 }을 보내 슬라이드를 넘길 수 있다
+    window.addEventListener('message', ({ source, data }) => {
+        if (!embedded || source !== window.parent || !data || isOverview() || dataDialog.open) return;
+        if (Number.isInteger(data.pptxSlide)) goTo(data.pptxSlide - 1);
+        else if (Number.isInteger(data.pptxStep)) goTo(current + data.pptxStep);
     });
 
     window.addEventListener('popstate', () => render(slideFromUrl()));
@@ -812,6 +967,7 @@ const drawChart = (() => {
     });
 
     connectEmbeddedFiles();
+    translateControls();
     fit();
     render(slideFromUrl());
     writeUrl('replaceState');

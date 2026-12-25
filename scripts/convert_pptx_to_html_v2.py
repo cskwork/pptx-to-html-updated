@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # 모듈 임포트
+from number_format import show_number
 from logger import ConversionLogger, LogLevel
 from animation_handler import AnimationHandler, animation_css, shadow_css
 from bundle import build_page, build_stylesheet, viewer_script, vendor_chart_script, write_single_file
@@ -168,7 +169,7 @@ class EnhancedPPTXToHTMLV2:
             try:
                 self.part_cache[path] = ET.fromstring(zip_ref.read(path))
             except (KeyError, ET.ParseError) as exc:
-                self.logger.warning(f"Could not read {path}", exception=exc)
+                self.logger.warning('Part of the deck could not be read: {name}', exception=exc, name=path)
                 self.part_cache[path] = None
         return self.part_cache[path]
 
@@ -347,7 +348,7 @@ class EnhancedPPTXToHTMLV2:
             self.rels_cache[rels_path] = rels_tree
             return rels_tree
         except Exception as e:
-            self.logger.error(f"Failed to load relationships: {rels_path}", exception=e)
+            self.logger.error('Part of the deck could not be read: {name}', exception=e, name=rels_path)
             return None
 
     def resolve_relationship(self, zip_ref, rels_path, rel_id):
@@ -384,8 +385,8 @@ class EnhancedPPTXToHTMLV2:
             return None
         url = safe_external_url(target)
         if url is None:
-            self.logger.warning(f"Link removed because it runs code or opens a local file: {target[:60]}",
-                                slide_num=self.slide_number)
+            self.logger.warning('Link removed because it runs code or opens a local file: {name}',
+                                slide_num=self.slide_number, name=target[:60])
             return None
         return {'url': url}
 
@@ -431,8 +432,8 @@ class EnhancedPPTXToHTMLV2:
         return position
 
     UNSUPPORTED_FILLS = {
-        'a:pattFill': 'Pattern fills are not supported',
-        'a:grpFill': 'Fills shared by a group are not supported'
+        'a:pattFill': 'Pattern fills are not supported, so a shape may have the wrong colour',
+        'a:grpFill': 'Fills shared by a group are not supported, so a shape may have the wrong colour'
     }
 
     def extract_shape_fill(self, sp_pr, style_elem=None) -> Dict:
@@ -477,7 +478,7 @@ class EnhancedPPTXToHTMLV2:
 
         for tag, reason in self.UNSUPPORTED_FILLS.items():
             if sp_pr.find(tag, self.ns) is not None:
-                self.logger.warning(f"{reason}, so a shape may have the wrong colour", slide_num=self.slide_number)
+                self.logger.warning(reason, slide_num=self.slide_number)
 
         fill_ref = style_elem.find('a:fillRef', self.ns) if style_elem is not None else None
         if fill_ref is not None and (fill_ref.get('idx') or '0') != '0':
@@ -1318,14 +1319,15 @@ class EnhancedPPTXToHTMLV2:
     def _build_chart_element(self, element: Dict) -> str:
         """Chart.js 요소 HTML 생성. 캔버스 안의 표는 화면 낭독기와 스크립트 실패 때 쓰인다."""
         config = element['chart_config']
-        title = chart_name(config)
-        table = chart_table(config)
+        language = self._deck_language()
+        title = chart_name(config, language)
+        table = chart_table(config, language)
 
         def row(cells, tag):
-            values = ('' if cell is None else f'{cell:,.15g}' if isinstance(cell, float) else str(cell) for cell in cells)
+            values = ('' if cell is None else show_number(cell, None) if isinstance(cell, float) else str(cell) for cell in cells)
             return f"<tr>{''.join(f'<{tag}>{html.escape(value)}</{tag}>' for value in values)}</tr>"
 
-        caption = ''.join(f'<span>{html.escape(line)}</span>' for line in [title] + axis_titles(config))
+        caption = ''.join(f'<span>{html.escape(line)}</span>' for line in [title] + axis_titles(config, language))
         config_attr = html.escape(json.dumps(config, ensure_ascii=False), quote=True)
         return (
             f'<div class="ppt-element chart-element{" ppt-animated" if element.get("animation") else ""}" data-shape-id="{html.escape(element.get("shape_id") or "", quote=True)}" '
@@ -1454,7 +1456,7 @@ class EnhancedPPTXToHTMLV2:
         if not media_path:
             return None
         if media_path not in zip_ref.NameToInfo:
-            self.logger.warning(f"Media file not found in the deck: {media_path}", slide_num=slide_num)
+            self.logger.warning('A picture or media file is missing from the deck: {name}', slide_num=slide_num, name=Path(media_path).name)
             return None
 
         if media_path not in self.media_cache:
@@ -1469,8 +1471,8 @@ class EnhancedPPTXToHTMLV2:
             self.media_cache[media_path] = f"assets/{name}"
             if source.suffix.lower() in UNSUPPORTED_IMAGES:
                 self.logger.warning(
-                    f"{source.name} is a {source.suffix[1:].upper()} picture, which browsers cannot show. "
-                    "Replace it with PNG or SVG in PowerPoint.", slide_num=slide_num)
+                    '{name} is a {kind} picture, which browsers cannot show. Replace it with PNG or SVG in PowerPoint.',
+                    slide_num=slide_num, name=source.name, kind=source.suffix[1:].upper())
         return self.media_cache[media_path]
 
     # === 테이블 추출 (기존 코드 유지) ===
@@ -1832,6 +1834,9 @@ class EnhancedPPTXToHTMLV2:
             if tag == 'AlternateContent':
                 # 새 기능(수식, 3D, 최신 차트)은 대체 그림을 함께 저장한다
                 branch = next((b for b in reversed(list(child)) if len(b)), None)
+                if any((data.get('uri') or '').endswith('/chartex') for data in child.iter(f"{{{self.ns['a']}}}graphicData")):
+                    self.logger.warning('A newer PowerPoint chart (such as a map, waterfall or treemap) cannot be drawn. '
+                                        'Paste it into the slide as a picture to keep it.', slide_num=self.slide_number)
                 if branch is not None:
                     self._process_children(branch, zip_ref, rels_path, elements, transform_chain, is_template)
                 continue
@@ -1854,7 +1859,7 @@ class EnhancedPPTXToHTMLV2:
                     for element in elements[first:]:
                         element.setdefault('group_ids', []).append(group_id)
             except Exception as exc:
-                self.logger.error(f"Skipped one {tag} element", exception=exc, slide_num=self.slide_number)
+                self.logger.error('One part of the slide could not be converted and was left out', exception=exc, slide_num=self.slide_number)
 
     @staticmethod
     def _non_visual(shape) -> ET.Element:
@@ -1969,15 +1974,16 @@ class EnhancedPPTXToHTMLV2:
                 # 온라인 비디오는 표지를 누르면 원래 주소로 간다
                 url = safe_external_url(target)
                 element['hyperlink'] = {'url': url} if url and '://' in url else element['hyperlink']
-                self.logger.warning(f"The {kind} is linked, not stored in the deck: {target}",
-                                    slide_num=self.slide_number)
+                self.logger.warning('A video is linked, not stored in the deck: {name}' if kind == 'video'
+                                    else 'A sound is linked, not stored in the deck: {name}',
+                                    slide_num=self.slide_number, name=target)
                 return
             element[kind] = self.extract_media(zip_ref, rels_path, rel_id, self.slide_number)
             if element[kind]:
                 playable = MEDIA_TYPES.get(Path(element[kind]).suffix.lower(), ('', False))[1]
                 if not playable:
-                    self.logger.warning(f"{Path(element[kind]).name} may not play in browsers. MP4 or MP3 is safest.",
-                                        slide_num=self.slide_number)
+                    self.logger.warning('{name} may not play in browsers. MP4 or MP3 is safest.',
+                                        slide_num=self.slide_number, name=Path(element[kind]).name)
                 getattr(self.logger, f'increment_{kind}')()
             return
 
@@ -2003,8 +2009,8 @@ class EnhancedPPTXToHTMLV2:
             if config is None:
                 if not uri.endswith('/chart'):
                     kind = uri.rstrip('/').rsplit('/', 1)[-1] or 'unknown'
-                    self.logger.warning(f"Embedded object skipped (type: {kind}). It has no picture to show in its place.",
-                                        slide_num=self.slide_number)
+                    self.logger.warning('Embedded object skipped (type: {kind}). It has no picture to show in its place.',
+                                        slide_num=self.slide_number, kind=kind)
                 return
             self.chart_counter += 1
             element = {'type': 'chart', 'chart_config': config,
@@ -2277,8 +2283,7 @@ class EnhancedPPTXToHTMLV2:
         if self.chart_counter:
             scripts.insert(0, vendor_chart_script(self.output_dir))
 
-        language = self.languages.most_common(1)[0][0] if self.languages else 'en'
-        page = build_page(title=stem, language=language, slides=slides, width=width, height=height,
+        page = build_page(title=stem, language=self._deck_language(), slides=slides, width=width, height=height,
                           stylesheet=f'{stem}.css', scripts=scripts)
         html_path = self.output_dir / f'{stem}.html'
         html_path.write_text(page, encoding='utf-8')
@@ -2286,6 +2291,10 @@ class EnhancedPPTXToHTMLV2:
             build_stylesheet(width, height, self.font_stacks, font_faces), encoding='utf-8')
         (self.output_dir / f'{stem}.js').write_text(viewer_script(), encoding='utf-8')
         return html_path
+
+    def _deck_language(self) -> str:
+        """덱의 글자에 가장 많이 쓰인 언어"""
+        return self.languages.most_common(1)[0][0] if self.languages else 'en'
 
     def _build_slide(self, slide: Dict) -> str:
         """슬라이드 한 장의 마크업"""
